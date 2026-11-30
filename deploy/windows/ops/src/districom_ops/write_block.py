@@ -72,7 +72,7 @@ from typing import Any
 
 from districom_backup.repo import write_atomic
 
-from districom_ops import database, tasklock
+from districom_ops import database, pg_maintenance, tasklock, wal_phase
 from districom_ops.install import Install
 from districom_ops.maintenance import MaintenanceWindow, WindowState
 from districom_ops.oplock import OperationLock
@@ -274,6 +274,27 @@ class Database:
             raise WriteBlockError("the application's test connection gave an unexpected answer")
 
 
+def _restore_autovacuum(install: Install, automatic: bool, oplog: OperationsLog, op: str) -> None:
+    """W2-C10: writes never come back with autovacuum suspended. An administrator's resume restores it with a reload
+    and checks it (PostgreSQL may have kept running after an interrupted C10); the automatic recovery only accepts
+    what its own start of PostgreSQL already showed restored."""
+    state = install.layout.state
+    if pg_maintenance.read_journal(state) is None:
+        return
+    if automatic:
+        raise WriteBlockError(pg_maintenance.blocker(state) or "autovacuum suspension not restored")
+    try:
+        password = database.superuser_password(install)
+
+        def sql(text: str) -> list[str]:
+            return database.query(install, text, role="postgres", password=password, dbname="postgres")
+
+        pg_maintenance.restore_running(state, sql)
+    except (pg_maintenance.SuspensionError, database.DatabaseError, database.QueryError) as exc:
+        raise WriteBlockError(f"autovacuum could not be restored: {exc}") from exc
+    oplog.step(op, "autovacuum_restored")
+
+
 def _require_lock(lock: OperationLock) -> None:
     if not lock.held:
         raise WriteBlockError("the write block needs the operations lock held")
@@ -364,6 +385,10 @@ def revert(install: Install, lock: OperationLock, owner: str) -> None:
         raise WriteBlockError("only the live owner reverts a write block; after an interruption use resume")
     if journal.changed.get("revert_failed"):
         raise WriteBlockError("a reversal that could not be verified is not retried; only resume leaves it")
+    # W2-C10: never during C10's network phase, never with autovacuum not shown restored (nothing changed yet).
+    for refused in (wal_phase.refusal(state, "revert"), pg_maintenance.blocker(state)):
+        if refused:
+            raise WriteBlockError(refused)
     journal = _save(state, journal, State.REVERTING)
     db = Database(install)
     if journal.changed.get("allow_connections_was") is True:
@@ -620,6 +645,9 @@ def resume(
     oplog.step(op, "resume_started", automatic=automatic, account=account or "unknown")
     context = lock.context(op)
     try:
+        refused = wal_phase.refusal(state, "resume")  # W2-C10: its window and its block must stay
+        if refused:
+            raise WriteBlockError(refused)
         journal = read_journal(state)
         oplog.step(op, "journal_found", journal=journal.state.value, block_owner=journal.owner or "")
         if automatic:
@@ -635,6 +663,7 @@ def resume(
             raise WriteBlockError(f"the write block belongs to {journal.owner}, not to {target}")
         db = Database(install)
         db.allows_connections()  # the operations connection works before anything is decided
+        _restore_autovacuum(install, automatic, oplog, op)
         _reconcile(install, db, op)
         journal = read_journal(state)
         if journal.state is State.NONE:

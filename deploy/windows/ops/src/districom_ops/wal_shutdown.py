@@ -50,7 +50,6 @@ import logging
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -76,10 +75,10 @@ from districom_backup.walnames import (
     segno_of_lsn,
 )
 
-from districom_ops import tasklock
+from districom_ops import pg_maintenance, proctree, tasklock, wal_phase
 from districom_ops.install import Install
 from districom_ops.logs import REDACTOR
-from districom_ops.oplock import OperationLock
+from districom_ops.oplock import LockBusy, OperationLock
 
 log = logging.getLogger("districom_ops")
 
@@ -90,6 +89,7 @@ ALLOWED = frozenset({("XLOG", "SWITCH"), ("XLOG", "CHECKPOINT_SHUTDOWN"), ("Stan
 # snapshot may stand there.
 ALLOWED_IN_TAIL = frozenset({("XLOG", "SWITCH"), ("Standby", "RUNNING_XACTS")})
 SHUTDOWN_CHECKPOINT = ("XLOG", "CHECKPOINT_SHUTDOWN")
+REQUIRED = ("cut", "repo1", "shutdown", "wal_after_cut", "controldata", "repo2")
 ARCHIVE_WAIT_SECONDS = 300
 STOP_SECONDS = 300
 MAX_SEGMENTS_AFTER_CUT = 64
@@ -110,6 +110,8 @@ _TOOL_TIMEOUT = 600
 REPO2_SECONDS = 1800
 RCLONE_NETWORK = ("--contimeout", "30s", "--timeout", "120s", "--retries", "2", "--low-level-retries", "5")
 TIME_LIMIT_EXIT = 124
+CANCEL_POLL_SECONDS = 0.5  # how often the network phase looks for a cancellation request (services stop)
+REACQUIRE_SECONDS = 300  # the final phase's bounded wait for operations.lock (a services stop may hold it)
 
 
 class WalShutdownError(Exception):
@@ -343,6 +345,7 @@ class Target:
     password: str | None = None
     superuser: str = "postgres"
     repo2_seconds: float = REPO2_SECONDS
+    running: Callable[[], bool] | None = None  # whether PostgreSQL runs, asked to the system (the service)
 
     def tool(self, name: str) -> str:
         return str(self.pg_bin / (name + (".exe" if sys.platform == "win32" else "")))
@@ -350,11 +353,14 @@ class Target:
 
 @dataclass
 class Repo2Budget:
-    """The time left to the repo2 step, shared by every rclone call of one run; it counts from the first call."""
+    """The time left to the repo2 step, shared by every rclone call of one run; it counts from the first call. It
+    also records why the step stopped early: the time limit, or a cancellation request of another operation."""
 
     seconds: float
     started: float | None = None
     expired: bool = False
+    cancelled: str | None = None  # the operation that asked to stop (services stop), if any
+    unconfirmed: bool = False  # rclone was told to end and the operating system did not confirm it
 
     def left(self) -> float:
         if self.started is None:
@@ -362,91 +368,120 @@ class Repo2Budget:
         return self.seconds - (time.monotonic() - self.started)
 
     def message(self) -> str:
+        if self.cancelled:
+            return f"repo2 interrupted by {self.cancelled}: rclone was stopped"
         return f"repo2's time limit of {self.seconds:.0f} s was reached: rclone was stopped"
+
+    def stopped(self) -> str | None:
+        return self.message() if self.cancelled or self.expired else None
 
 
 @dataclass(frozen=True)
 class BoundedRemote(CryptRemote):
     """The encrypted remote with the time limit of the step: each rclone call gets what is left, with its own
-    network timeouts; at the limit (or on any interruption of C10) rclone and every process it started are killed,
-    and every later call fails at once. Output goes to files, never to pipes a stray child could hold open.
+    network timeouts. At the limit, on a cancellation request of another operation (``cancel`` answers its name)
+    or on any interruption of C10, rclone and every process it started are killed together (a Job Object on
+    Windows, :mod:`proctree`) and the end is confirmed by the operating system; every later call fails at once.
     ``command`` is how rclone is started (empty: ``rclone``; the tests start a stand-in)."""
 
     budget: Repo2Budget = field(default_factory=lambda: Repo2Budget(REPO2_SECONDS))
     command: tuple[str, ...] = ()
+    cancel: Callable[[], str | None] | None = field(default=None, compare=False)
 
     @classmethod
-    def of(cls, remote: CryptRemote, seconds: float) -> "BoundedRemote":
-        return cls(remote.base, remote.password, remote.rclone, Repo2Budget(seconds))
+    def of(cls, remote: CryptRemote, seconds: float, cancel: Callable[[], str | None] | None = None) -> "BoundedRemote":
+        return cls(remote.base, remote.password, remote.rclone, Repo2Budget(seconds), cancel=cancel)
 
     def run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        stopped = self.budget.stopped()
+        if stopped is None and self.cancel is not None:
+            asked = self.cancel()
+            if asked:
+                self.budget.cancelled = asked
+                stopped = self.budget.message()
         left = self.budget.left()
-        if left <= 0:
+        if stopped is None and left <= 0:
             self.budget.expired = True
-            return subprocess.CompletedProcess(list(args), TIME_LIMIT_EXIT, "", self.budget.message())
+            stopped = self.budget.message()
+        if stopped is not None:
+            return subprocess.CompletedProcess(list(args), TIME_LIMIT_EXIT, "", stopped)
         argv = [*(self.command or (self.rclone,)), *RCLONE_NETWORK, *args]
-        return _bounded(argv, self._env(), left, self.budget)
+        return _bounded(argv, self._env(), left, self.budget, self.cancel)
 
 
-def _own_group() -> dict[str, Any]:
-    if sys.platform == "win32":
-        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-    return {"start_new_session": True}
+def _wait(
+    tree: proctree.Tree, seconds: float, budget: Repo2Budget, cancel: Callable[[], str | None] | None
+) -> int | None:
+    """The exit code, or None when the step must stop (time limit or a cancellation request)."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return tree.wait(min(CANCEL_POLL_SECONDS, max(deadline - time.monotonic(), 0.01)))
+        except subprocess.TimeoutExpired:
+            pass
+        if time.monotonic() >= deadline:
+            budget.expired = True
+            return None
+        asked = cancel() if cancel is not None else None
+        if asked:
+            budget.cancelled = asked
+            return None
 
 
-def _kill_tree(process: "subprocess.Popen[bytes]") -> None:
-    if sys.platform == "win32":
-        subprocess.run(["taskkill.exe", "/T", "/F", "/PID", str(process.pid)],  # noqa: S603, S607 - System32
-                       capture_output=True, check=False, timeout=60)  # fmt: skip
-    else:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        process.wait(timeout=60)
-
-
-def _wait(process: "subprocess.Popen[bytes]", seconds: float) -> int:
-    return process.wait(timeout=seconds)
+def _end(tree: proctree.Tree, budget: Repo2Budget) -> None:
+    tree.kill()
+    if not tree.ended():
+        budget.unconfirmed = True
+        log.critical("wal_shutdown_rclone_not_ended", extra={"pid": tree.pid})
 
 
 def _bounded(
-    argv: list[str], env: dict[str, str], seconds: float, budget: Repo2Budget
-) -> subprocess.CompletedProcess[str]:
+    argv: list[str], env: dict[str, str], seconds: float, budget: Repo2Budget,
+    cancel: Callable[[], str | None] | None = None,
+) -> subprocess.CompletedProcess[str]:  # fmt: skip
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        process = subprocess.Popen(  # noqa: S603 - rclone, with fixed arguments
-            argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, **_own_group()
-        )
         try:
-            code = _wait(process, seconds)
-        except subprocess.TimeoutExpired:
-            budget.expired = True
-            _kill_tree(process)
-            code = TIME_LIMIT_EXIT
-            log.error("wal_shutdown_repo2_time_limit", extra={"seconds": budget.seconds})
-        except BaseException:  # C10 interrupted (Ctrl+C, an error): rclone never outlives it
-            _kill_tree(process)
-            raise
+            tree = proctree.Tree(argv, env, out, err)
+        except (OSError, proctree.TreeError) as exc:
+            return subprocess.CompletedProcess(argv, 1, "", f"rclone could not start ({type(exc).__name__}: {exc})")
+        with tree:
+            try:
+                code = _wait(tree, seconds, budget, cancel)
+            except BaseException:  # C10 interrupted (Ctrl+C, an error): rclone never outlives it
+                _end(tree, budget)
+                raise
+            if code is None:
+                _end(tree, budget)
+                log.error("wal_shutdown_repo2_stopped", extra={"reason": "cancelled" if budget.cancelled
+                                                               else "time_limit"})  # fmt: skip
+                code = TIME_LIMIT_EXIT
+            elif tree.active() != 0:  # rclone ended but left something behind: never kept
+                _end(tree, budget)
         out.seek(0)
         err.seek(0)
         stdout = out.read().decode("utf-8", "replace")
         stderr = err.read().decode("utf-8", "replace")
-    if budget.expired:
-        stderr = (stderr.rstrip() + "\n" + budget.message()).lstrip()
+    stopped = budget.stopped()
+    if stopped:
+        stderr = (stderr.rstrip() + "\n" + stopped).lstrip()
     return subprocess.CompletedProcess(argv, code, stdout, stderr)
 
 
-def _expired(remote: CryptRemote) -> Repo2Budget | None:
-    return remote.budget if isinstance(remote, BoundedRemote) and remote.budget.expired else None
+def _stopped(remote: CryptRemote) -> str | None:
+    return remote.budget.stopped() if isinstance(remote, BoundedRemote) else None
 
 
 @dataclass
 class Hooks:
-    """Points where the tests inject a fault (C10-2 to C10-9). Production passes none."""
+    """Points where the tests inject a fault (C10-2 to C10-9 and the phases). Production passes none."""
 
+    after_suspend: Callable[[], object] | None = None
     after_cut: Callable[[], object] | None = None
     after_archive: Callable[[], object] | None = None
     after_push: Callable[[], object] | None = None
     stop: Callable[[], object] | None = None
+    network: Callable[[], object] | None = None  # in the network phase, operations.lock released
+    before_reacquire: Callable[[], object] | None = None
 
 
 @dataclass
@@ -458,6 +493,8 @@ class Result:
     evidence: dict[str, Any] | None = None
     diagnostics: str = ""
     finished_at: str | None = None
+    interrupted_by: str | None = None  # another operation (services stop) asked C10 to stop
+    lock_lost: bool = False  # the final phase did not get operations.lock back
 
     def check(self, name: str) -> dict[str, Any]:
         return self.checks.setdefault(name, {"ok": False, "problems": []})
@@ -469,8 +506,20 @@ class Result:
 
     @property
     def passed(self) -> bool:
-        names = ("cut", "repo1", "shutdown", "wal_after_cut", "controldata", "repo2")
-        return all(self.checks.get(n, {}).get("ok") is True for n in names)
+        # ``autovacuum`` and ``final`` exist only in an installation run (its suspension and its network phase).
+        names = (*REQUIRED, *(n for n in ("autovacuum", "final") if n in self.checks))
+        return (
+            not self.interrupted_by
+            and not self.lock_lost
+            and all(self.checks.get(n, {}).get("ok") is True for n in names)
+        )
+
+    @property
+    def may_give_back(self) -> bool:
+        """Whether the trial may start PostgreSQL again and revert the block: never after a stop asked by another
+        operation, a lost lock or a state that changed while the lock was released (the safe state stays for an
+        administrator)."""
+        return not self.interrupted_by and not self.lock_lost and self.checks.get("final", {"ok": True})["ok"]
 
     @property
     def verdict(self) -> str:
@@ -484,6 +533,8 @@ class Result:
             "operation": self.operation,
             "verdict": self.verdict,
             "evidence_complete": self.passed,
+            "interrupted_by": self.interrupted_by,
+            "lock_lost": self.lock_lost,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "cut": self.cut,
@@ -736,10 +787,10 @@ def check_repo2(
     # In batches, each one compared and removed before the next: the day's WAL never sits whole on the disk twice.
     for index in range(0, len(walset.content), DOWNLOAD_BATCH):
         batch = walset.content[index : index + DOWNLOAD_BATCH]
-        error = _download(remote, batch, folder) if not _expired(remote) else None
-        budget = _expired(remote)
-        if budget is not None:  # the files not downloaded are not checked, not "missing"
-            problems.append(f"{budget.message()}; {len(walset.content) - index} files of the fixed set not checked")
+        error = _download(remote, batch, folder) if not _stopped(remote) else None
+        stopped = _stopped(remote)
+        if stopped is not None:  # the files not downloaded are not checked, not "missing"
+            problems.append(f"{stopped}; {len(walset.content) - index} files of the fixed set not checked")
             break
         if error and error not in errors:
             errors.append(error)
@@ -758,9 +809,9 @@ def check_repo2(
             else:
                 path.unlink(missing_ok=True)
     problems[:0] = [f"the download from repo2 failed: {e}" for e in errors]
-    sizes = _remote_sizes(remote) if walset.older and not _expired(remote) else {}
-    if walset.older and _expired(remote):
-        problems.append(f"{len(walset.older)} older segments not checked in repo2 (time limit)")
+    sizes = _remote_sizes(remote) if walset.older and not _stopped(remote) else {}
+    if walset.older and _stopped(remote):
+        problems.append(f"{len(walset.older)} older segments not checked in repo2 (repo2 stopped early)")
     elif sizes is None:
         problems.append("repo2's WAL listing could not be read (continuity)")
     else:
@@ -773,23 +824,50 @@ def check_repo2(
     return problems, summary, copies
 
 
+@dataclass
+class Pending:
+    """What the repo2 step needs from the local steps."""
+
+    cut: Cut
+    walset: WalSet
+    reference: dict[str, str]
+    keep: set[str]
+    repo1_hashes: dict[str, str]
+    last: Record | None
+    staging: Path
+
+
 def verify(target: Target, owner: str, hooks: Hooks | None = None) -> Result:
-    """Run the steps on ``target``; never raises for a FAIL (the result says it). Leaves PostgreSQL stopped (or as
-    the failing step left it)."""
+    """Run every step on ``target`` in one go (no installation: no lock phases); never raises for a FAIL (the result
+    says it). Leaves PostgreSQL stopped (or as the failing step left it)."""
     hooks = hooks or Hooks()
     result = Result(owner, _now(), diagnostics=str(target.diagnostics))
     target.diagnostics.mkdir(parents=True, exist_ok=True)
+    pending = _guarded(result, lambda: _verify_local(target, owner, hooks, result))
+    if pending is not None:
+        copies2 = _guarded(result, lambda: _verify_remote(target, pending, hooks, result)) or []
+        _finalize(result, target, pending, copies2)
+    return _conclude(result, target)
+
+
+def _guarded(result: Result, step: "Callable[[], Any]") -> Any:
     try:
-        _verify(target, owner, hooks, result)
+        return step()
     except WalShutdownError as exc:
         result.fail("run", str(exc))
     except (OSError, RepoUnavailableError) as exc:
         result.fail("run", f"{type(exc).__name__} while verifying")
+    return None
+
+
+def _conclude(result: Result, target: Target) -> Result:
     result.finished_at = _now()
-    for name in ("cut", "repo1", "shutdown", "wal_after_cut", "controldata", "repo2"):
+    for name in REQUIRED:
         entry = result.checks.setdefault(name, {"ok": False, "problems": ["not reached"]})
         if not entry["problems"] and entry.get("ok") is not True:
             entry["problems"].append("not reached")
+    if not result.passed:
+        result.evidence = None
     _write(target.diagnostics / "result.json", json.dumps(result.to_json(), indent=1, ensure_ascii=False))
     return result
 
@@ -803,7 +881,11 @@ def _ok(result: Result, name: str, problems: list[str], **detail: Any) -> None:
                                                 if len(every) > MAX_PROBLEMS else [])  # fmt: skip
 
 
-def _verify(target: Target, owner: str, hooks: Hooks, result: Result) -> None:
+def _verify_local(
+    target: Target, owner: str, hooks: Hooks, result: Result, after_stop: Callable[[], None] | None = None
+) -> "Pending | None":
+    """Steps 1 to 6, on the machine. Returns what repo2 needs, or None when repo2 cannot be checked (its check is
+    then already failed with the reason)."""
     diag = target.diagnostics
     cut = take_cut(target, owner)
     result.cut = cut.to_json()
@@ -859,6 +941,8 @@ def _verify(target: Target, owner: str, hooks: Hooks, result: Result) -> None:
         _ok(result, "shutdown", [], mode="fast" if hooks.stop is None else "test hook")
     except Exception as exc:  # the stop failed: what the WAL and the control file say is still read
         _ok(result, "shutdown", [f"the clean shutdown failed ({type(exc).__name__}: {REDACTOR.text(str(exc))[:200]})"])
+    if after_stop is not None:
+        after_stop()  # the autovacuum suspension ends here, with PostgreSQL stopped and no SQL
 
     # 5. The WAL after the cut.
     staging = diag / "wal-after-cut"
@@ -877,40 +961,67 @@ def _verify(target: Target, owner: str, hooks: Hooks, result: Result) -> None:
         state=fields.get("Database cluster state"), checkpoint=fields.get("Latest checkpoint location"),
         timeline=fields.get("Latest checkpoint's TimeLineID"))  # fmt: skip
 
-    # 7. repo2: pushed only after repo1 verified, then downloaded and compared by content.
+    # What repo2 needs, fixed before anything is sent.
     reference = {**repo1_hashes, **local}
     keep = {cut.segment_name, *(walset.histories if walset else [])}
     if target.remote is None:
         _ok(result, "repo2", [target.remote_problem or "repo2 is not configured"])
-    elif walset is None:
+        return None
+    if walset is None:
         _ok(result, "repo2", ["not checked: the fixed set could not be computed"])
+        return None
+    return Pending(cut, walset, reference, keep, repo1_hashes, last, staging)
+
+
+def bounded(target: Target, cancel: Callable[[], str | None] | None = None) -> Target:
+    """The real remote with its time limit (and the cancellation check of the network phase); a test's own remote
+    stays as it is."""
+    if type(target.remote) is CryptRemote:
+        return replace(target, remote=BoundedRemote.of(target.remote, target.repo2_seconds, cancel))
+    if isinstance(target.remote, BoundedRemote) and cancel is not None and target.remote.cancel is None:
+        return replace(target, remote=replace(target.remote, cancel=cancel))
+    return target
+
+
+def _verify_remote(target: Target, pending: Pending, hooks: Hooks, result: Result) -> list[dict[str, str]]:
+    """Step 7, repo2: pushed only after repo1 verified, then downloaded and compared by content (D1, D2). Returns
+    the copies for the evidence (used only if the result is accepted)."""
+    target = bounded(target)
+    assert target.remote is not None
+    pushed, push_problems = False, []
+    if result.checks["repo1"]["ok"]:
+        try:
+            push(target.repo1, target.remote)
+            pushed = True
+        except (OffsiteError, OSError, subprocess.SubprocessError) as exc:
+            push_problems.append(f"the push to repo2 failed: {REDACTOR.text(str(exc)).splitlines()[-1][:300]}")
     else:
-        if type(target.remote) is CryptRemote:  # the real remote: bounded (the tests may pass their own)
-            target = replace(target, remote=BoundedRemote.of(target.remote, target.repo2_seconds))
-        assert target.remote is not None
-        pushed, push_problems = False, []
-        if result.checks["repo1"]["ok"]:
-            try:
-                push(target.repo1, target.remote)
-                pushed = True
-            except (OffsiteError, OSError, subprocess.SubprocessError) as exc:
-                push_problems.append(f"the push to repo2 failed: {REDACTOR.text(str(exc)).splitlines()[-1][:300]}")
-        else:
-            push_problems.append("not pushed: repo1 did not verify (a copy that does not verify is never sent)")
-        if hooks.after_push:
-            hooks.after_push()
-        problems, summary, copies2 = check_repo2(target, cut, walset, reference, keep)
-        _ok(result, "repo2", [*push_problems, *problems], pushed=pushed, time_limit_seconds=target.repo2_seconds,
-            **summary)  # fmt: skip
-        if result.passed:
-            copies1 = [{"repo": "repo1", "path": str(target.repo1 / "wal" / n), "sha256": repo1_hashes[n]}
-                       for n in sorted(keep)]  # fmt: skip
-            assert last is not None  # a PASS has the shutdown checkpoint as its last record
-            result.evidence = {"cut_lsn": format_lsn(cut.cut_lsn), "checkpoint_lsn": format_lsn(last.lsn),
-                               "timeline": cut.timeline, "restore_point": cut.restore_point,
-                               "copies": copies1 + copies2}  # fmt: skip
-    if result.passed:
-        shutil.rmtree(staging, ignore_errors=True)  # the WAL after the cut is only kept to diagnose a FAIL
+        push_problems.append("not pushed: repo1 did not verify (a copy that does not verify is never sent)")
+    if hooks.after_push:
+        hooks.after_push()
+    problems, summary, copies2 = check_repo2(target, pending.cut, pending.walset, pending.reference, pending.keep)
+    _ok(result, "repo2", [*push_problems, *problems], pushed=pushed, time_limit_seconds=target.repo2_seconds,
+        **summary)  # fmt: skip
+    if isinstance(target.remote, BoundedRemote):
+        if target.remote.budget.cancelled:
+            result.interrupted_by = target.remote.budget.cancelled
+        if target.remote.budget.unconfirmed:
+            _ok(result, "repo2", ["the operating system did not confirm the end of rclone"])
+    return copies2
+
+
+def _finalize(result: Result, target: Target, pending: Pending, copies2: list[dict[str, str]]) -> None:
+    """The evidence, only once every check passed (in an installation, after the final phase revalidated)."""
+    if not result.passed:
+        return
+    cut, last = pending.cut, pending.last
+    copies1 = [{"repo": "repo1", "path": str(target.repo1 / "wal" / n), "sha256": pending.repo1_hashes[n]}
+               for n in sorted(pending.keep)]  # fmt: skip
+    assert last is not None  # a PASS has the shutdown checkpoint as its last record
+    result.evidence = {"cut_lsn": format_lsn(cut.cut_lsn), "checkpoint_lsn": format_lsn(last.lsn),
+                       "timeline": cut.timeline, "restore_point": cut.restore_point,
+                       "copies": copies1 + copies2}  # fmt: skip
+    shutil.rmtree(pending.staging, ignore_errors=True)  # the WAL after the cut is only kept to diagnose a FAIL
 
 
 # --- in an installation: preconditions, the target and the trial command ------------------------------------------
@@ -985,6 +1096,9 @@ def target_for(install: Install, diagnostics: Path) -> Target:
         winservice.stop(database.PG_SERVICE)
         winservice.wait_for(database.PG_SERVICE, {State.STOPPED}, STOP_SECONDS)
 
+    def running() -> bool:
+        return winservice.status(database.PG_SERVICE).state is not State.STOPPED
+
     return Target(
         pg_bin=install.pg_bin("pg_ctl").parent,
         data=install.pg_data,
@@ -995,17 +1109,218 @@ def target_for(install: Install, diagnostics: Path) -> Target:
         remote=remote,
         remote_problem=remote_problem,
         password=database.superuser_password(install),
+        running=running,
     )
 
 
+# --- the three phases (Enzo, 2026-11-30) -------------------------------------------------------------------------
+#
+# 1. Local, with operations.lock and backup.lock: preconditions, the autovacuum suspension, the cut, the fixed set,
+#    repo1, the shutdown (the suspension file goes), pg_waldump and pg_controldata.
+# 2. Network, with backup.lock only: repo2, bounded, cancellable by a request of another operation (services stop).
+#    The window and the C9-B block stay; services start, the start of PostgreSQL, maintenance close and resume are
+#    refused (wal_phase), heavy tasks by backup.lock, maintenance open by the window.
+# 3. Final, operations.lock again (the same lock object, so the same token): everything is checked again, because
+#    the same token says nothing about what happened while the lock was free. Only then is the result accepted.
+
+
+def foreign_request(state_dir: Path) -> str | None:
+    """The operation of a valid cancellation request, if any (C10 itself never writes one; at its start none was
+    valid, preconditions)."""
+    request = tasklock.cancel_request(state_dir)
+    return request.operation if request is not None else None
+
+
+@dataclass
+class Snapshot:
+    """What the local phase left: PostgreSQL stopped with this control file."""
+
+    state: str | None
+    checkpoint: str | None
+    timeline: str | None
+
+    @classmethod
+    def read(cls, target: Target) -> "Snapshot":
+        fields, _ = controldata(target)
+        return cls(fields.get("Database cluster state"), fields.get("Latest checkpoint location"),
+                   fields.get("Latest checkpoint's TimeLineID"))  # fmt: skip
+
+
+def postgresql_problems(target: Target, before: Snapshot) -> list[str]:
+    """PostgreSQL still stopped and its control file unchanged since the local phase (nobody started it)."""
+    problems = []
+    if target.running is not None and target.running():
+        problems.append("PostgreSQL is running: it was started while C10 verified repo2")
+    if (target.data / "postmaster.pid").exists():
+        problems.append("postmaster.pid exists: PostgreSQL was started while C10 verified repo2")
+    now = Snapshot.read(target)
+    if now != before:
+        problems.append(f"the control file changed while C10 verified repo2 (state {now.state}, checkpoint "
+                        f"{now.checkpoint}; before {before.state}, {before.checkpoint})")  # fmt: skip
+    return problems
+
+
+def network_phase(
+    state_dir: Path,
+    lock: OperationLock,
+    heavy: tasklock.FileLock,
+    owner: str,
+    result: Result,
+    work: Callable[[Callable[[], str | None]], "Repo2Budget | None"],
+    revalidate: Callable[[], list[str]],
+    hooks: Hooks,
+    reacquire_seconds: float = REACQUIRE_SECONDS,
+    **detail: Any,
+) -> None:
+    """Phases 2 and 3. ``work(cancel)`` runs repo2 and returns its budget; ``revalidate`` lists what changed. The
+    result's ``final`` check, ``interrupted_by`` and ``lock_lost`` say how it ended. ``heavy`` is released early
+    only after a cancellation, once the operating system confirmed rclone ended (the stop waits for it)."""
+    token = lock.token
+    wal_phase.write(state_dir, owner, wal_phase.NETWORK, token, **detail)
+    lock.release()
+    budget: Repo2Budget | None = None
+    try:
+        if hooks.network:
+            hooks.network()
+        budget = work(lambda: foreign_request(state_dir))
+    finally:
+        if budget is not None and budget.cancelled:
+            result.interrupted_by = budget.cancelled
+            if not budget.unconfirmed:  # let the stop go on: nothing of C10's transfer is left
+                _drop_running(state_dir, owner)
+                heavy.release()
+        wal_phase.write(state_dir, owner, "final", token)
+        if hooks.before_reacquire:
+            hooks.before_reacquire()
+        try:
+            lock.acquire(timeout=reacquire_seconds)
+        except LockBusy:
+            result.lock_lost = True
+    if result.lock_lost:
+        _ok(result, "final", [f"operations.lock was not recovered in {reacquire_seconds:.0f} s: nothing is "
+                              "accepted and nothing is touched"])  # fmt: skip
+        return
+    problems = revalidate()
+    late = foreign_request(state_dir)
+    if late and not result.interrupted_by:
+        result.interrupted_by = late
+    if result.interrupted_by:
+        problems.append(f"{result.interrupted_by} asked C10 to stop: the result is not accepted, PostgreSQL stays "
+                        "stopped and the block stays")  # fmt: skip
+    _ok(result, "final", problems)
+
+
+def revalidation(install: Install, lock: OperationLock, owner: str, target: Target, before: Snapshot) -> list[str]:
+    """Phase 3: the lock really held by this object, the holder record its own, the window and the C9-B block still
+    those of ``owner`` with this token, the phase record its own, PostgreSQL still stopped as it was left."""
+    from districom_ops import write_block
+    from districom_ops.maintenance import WindowState
+
+    state = install.layout.state
+    problems = []
+    if not lock._really_held() or (lock.holder() or {}).get("token") != lock.token:
+        problems.append("the operations lock is not held by this C10")
+    status = write_block._window(install).status(install.ops.maintenance_max_minutes)
+    if status.state is not WindowState.OPEN or status.window is None or status.window.operation_id != owner:
+        problems.append(f"the maintenance window is no longer the open window of {owner} ({status.state.value})")
+    try:
+        journal = write_block.read_journal(state)
+        if journal.state is not write_block.State.BLOCKED or journal.owner != owner or journal.owner_lock != lock.token:
+            problems.append(f"the C9-B block is no longer {owner}'s with this lock ({journal.state.value})")
+    except write_block.WriteBlockError as exc:
+        problems.append(f"the C9-B journal cannot be read: {exc}")
+    record = wal_phase.read(state) or {}
+    if record.get("owner") != owner or record.get("lock") != wal_phase.token_digest(lock.token):
+        problems.append("the phase record is not this C10's")
+    return problems + postgresql_problems(target, before)
+
+
+def _drop_running(state_dir: Path, owner: str) -> None:
+    with contextlib.suppress(OSError):
+        running_now = tasklock.running_task(state_dir) or {}
+        if running_now.get("task") == TASK and running_now.get("run_id") == owner:
+            (tasklock.tasks_dir(state_dir) / tasklock.RUNNING).unlink(missing_ok=True)
+
+
+def _superuser_sql(install: Install) -> Callable[[str], list[str]]:
+    from districom_ops import database
+
+    password = database.superuser_password(install)
+
+    def sql(text: str) -> list[str]:
+        try:
+            return database.query(install, text, role="postgres", password=password, dbname="postgres")
+        except database.QueryError as exc:
+            raise pg_maintenance.SuspensionError(f"the superuser session failed ({exc})") from exc
+
+    return sql
+
+
+def suspend_autovacuum(install: Install, owner: str, wait_seconds: float = pg_maintenance.WORKERS_WAIT_SECONDS) -> None:
+    """Before the cut (SQL allowed): the protocol of :mod:`pg_maintenance`. Raises :class:`WalShutdownError` (no cut)
+    after restoring what it changed."""
+    from districom_ops import database
+
+    state = install.layout.state
+    pg_maintenance.folder(state).mkdir(parents=True, exist_ok=True)
+    _restrict_maintenance(install)
+    try:
+        pg_maintenance.suspend(state, owner, _superuser_sql(install),
+                               include_present=database.has_maintenance_include(install),
+                               wait_seconds=wait_seconds)  # fmt: skip
+    except (pg_maintenance.SuspensionError, database.DatabaseError) as exc:
+        raise WalShutdownError(f"autovacuum: {exc}") from exc
+
+
+def _restrict_maintenance(install: Install) -> None:
+    """The C3 rule of ``state\\pg-maintenance``: PostgreSQL reads, the stack reads and deletes, nobody else."""
+    if sys.platform != "win32":
+        return
+    from districom_ops import ntfs, services
+
+    folder = pg_maintenance.folder(install.layout.state)
+    rule = services.permission_policy(install).rule_for(folder)
+    if rule is None:
+        raise WalShutdownError("the permission policy has no rule for the maintenance folder")
+    ntfs.write(folder, rule.protected, rule.aces(True))
+
+
+def _end_suspension(install: Install, result: Result) -> None:
+    """After the shutdown: the file goes (no SQL). A failure keeps the journal, and the result fails."""
+    try:
+        pg_maintenance.remove_file(install.layout.state)
+        _ok(result, "autovacuum", [], suspended=True, file_removed=True)
+    except pg_maintenance.SuspensionError as exc:
+        _ok(result, "autovacuum", [str(exc)], suspended=True, file_removed=False)
+
+
+def restore_autovacuum(install: Install, postgresql_running: bool) -> None:
+    """For an administrator's path after an interruption: with PostgreSQL running, remove and reload and show it
+    restored; with it stopped, remove the file (the start checks the value). Raises :class:`WalShutdownError`."""
+    state = install.layout.state
+    if pg_maintenance.read_journal(state) is None and not pg_maintenance.conf_file(state).exists():
+        return
+    try:
+        if postgresql_running:
+            pg_maintenance.restore_running(state, _superuser_sql(install))
+        else:
+            pg_maintenance.remove_file(state)
+    except (pg_maintenance.SuspensionError, OSError) as exc:
+        raise WalShutdownError(f"autovacuum could not be restored: {exc}") from exc
+
+
 def run(install: Install, lock: OperationLock, owner: str, hooks: Hooks | None = None) -> Result:
-    """C10 in an installation, by the owner of the window and of the block. Raises :class:`WalShutdownError` when it
-    does not start (nothing changed); otherwise returns the result, PASS or FAIL, with PostgreSQL stopped."""
+    """C10 in an installation, by the owner of the window and of the block, in three phases. Raises
+    :class:`WalShutdownError` when it does not start (the autovacuum suspension restored, no cut); otherwise
+    returns the result, PASS or FAIL, with PostgreSQL stopped. On return ``lock`` is held again unless
+    ``result.lock_lost``."""
     from districom_ops import write_block
 
+    hooks = hooks or Hooks()
     state = install.layout.state
     heavy = preconditions(install, lock, owner)
     oplog = write_block._record(install)
+    token = lock.token
     try:
         running = {"task": TASK, "run_id": owner, "started_at": _now(), "pid": os.getpid()}
         write_atomic(tasklock.tasks_dir(state) / tasklock.RUNNING, json.dumps(running).encode("utf-8"))
@@ -1014,46 +1329,108 @@ def run(install: Install, lock: OperationLock, owner: str, hooks: Hooks | None =
         _restrict(folder)
         diagnostics = folder / f"{owner}-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
         target = target_for(install, diagnostics)
+        wal_phase.write(state, owner, "local", token, diagnostics=str(diagnostics))
         oplog.step(owner, "wal_shutdown_started")
         log.info("wal_shutdown_started", extra={"operation": owner})
-        result = verify(target, owner, hooks)
+        suspend_autovacuum(install, owner)
+        oplog.step(owner, "autovacuum_suspended")
+        if hooks.after_suspend:
+            hooks.after_suspend()
+        result = Result(owner, _now(), diagnostics=str(diagnostics))
+        diagnostics.mkdir(parents=True, exist_ok=True)
+
+        def end_suspension() -> None:
+            _end_suspension(install, result)
+
+        pending = _guarded(result, lambda: _verify_local(target, owner, hooks, result, after_stop=end_suspension))
+        if "autovacuum" not in result.checks:  # the local steps ended before the shutdown
+            _ok(result, "autovacuum", ["the suspension did not end with the shutdown: see restore"])
+        copies2: list[dict[str, str]] = []
+        if pending is not None:
+            before = Snapshot.read(target)
+            oplog.step(owner, "wal_shutdown_network_phase")
+
+            def work(cancel: Callable[[], str | None]) -> Repo2Budget | None:
+                bounded_target = bounded(target, cancel)
+                copies2.extend(_guarded(result, lambda: _verify_remote(bounded_target, pending, hooks, result)) or [])
+                remote = bounded_target.remote
+                return remote.budget if isinstance(remote, BoundedRemote) else None
+
+            network_phase(state, lock, heavy, owner, result, work,
+                          lambda: revalidation(install, lock, owner, target, before), hooks,
+                          checkpoint=before.checkpoint, repo2_seconds=target.repo2_seconds)  # fmt: skip
+            _finalize(result, target, pending, copies2)
+        _conclude(result, target)
+        end = "lost" if result.lock_lost else "interrupted" if result.interrupted_by else "finished"
+        wal_phase.write(state, owner, end, token, verdict=result.verdict)
         failed = [name for name, check in result.checks.items() if not check.get("ok")]
-        oplog.step(owner, "wal_shutdown_finished", verdict=result.verdict, failed=",".join(failed))
+        oplog.step(owner, "wal_shutdown_finished", verdict=result.verdict, failed=",".join(failed),
+                   interrupted_by=result.interrupted_by or "", lock_lost=str(result.lock_lost).lower())  # fmt: skip
         (log.info if result.passed else log.error)(
             "wal_shutdown_finished", extra={"operation": owner, "verdict": result.verdict, "failed": failed,
                                             "problems": [p[:200] for p in result.problems()][:20]})  # fmt: skip
         return result
-    finally:
+    except BaseException:
         with contextlib.suppress(OSError):
-            running_now = tasklock.running_task(state) or {}
-            if running_now.get("task") == TASK and running_now.get("run_id") == owner:
-                (tasklock.tasks_dir(state) / tasklock.RUNNING).unlink(missing_ok=True)
-        heavy.release()
+            record = wal_phase.read(state) or {}
+            if record.get("owner") == owner and record.get("phase") not in ("finished", "interrupted", "lost"):
+                wal_phase.write(state, owner, "aborted", token)
+        raise
+    finally:
+        _drop_running(state, owner)
+        heavy.release()  # nothing if the network phase already released it; the OS frees it at exit otherwise
 
 
 def trial(install: Install, reason: str, cancel_wait_seconds: float, hooks: Hooks | None = None) -> Result:
     """``districom-ops wal verify-shutdown``: C10 inside a window and a block of its own operation, then everything
-    back as it was (PostgreSQL started again, the block reverted, the window closed as reverted). It never shuts
-    Windows down and never repairs a FAIL: the diagnostics stay. If PostgreSQL does not start again, the block and
-    the window stay (the safe side) until an administrator resolves them (``resume``)."""
+    back as it was (autovacuum shown restored, PostgreSQL started again, the block reverted, the window closed as
+    reverted). It never shuts Windows down and never repairs a FAIL: the diagnostics stay.
+
+    Nothing is given back (the window, the block and PostgreSQL stopped stay for an administrator: ``maintenance
+    close``, ``services start``, ``resume``) when another operation asked C10 to stop, when the final phase did not
+    get the lock back or found the state changed, when C10 was interrupted after its local phase, or when
+    autovacuum cannot be shown restored."""
     from districom_ops import services, write_block
     from districom_ops.maintenance import open_stopping_tasks
     from districom_ops.oplog import Event, Kind
 
     window = write_block._window(install)
     owner = open_stopping_tasks(window, Kind.MANUAL, reason, cancel_wait_seconds)
-    lock = services.operations_lock(install, "wal_verify_shutdown").acquire(timeout=services.LOCK_SECONDS)
+    lock = services.operations_lock(install, TASK).acquire(timeout=services.LOCK_SECONDS)
     try:
         try:
             write_block.block(install, lock, owner)
         except write_block.WriteBlockError:
             window.close(owner, Event.REVERTED, lock=lock)
             raise
+        result: Result | None = None
         try:
-            return run(install, lock, owner, hooks)
+            result = run(install, lock, owner, hooks)
+            return result
         finally:
-            services.start_chain(install, until=services.PG)
-            write_block.revert(install, lock, owner)
-            window.close(owner, Event.REVERTED, lock=lock)
+            record = wal_phase.read(install.layout.state) or {}
+            reached_network = any(h.get("phase") == wal_phase.NETWORK for h in record.get("history", []))
+            if result is not None and not result.may_give_back:
+                _leave(install, owner, "interrupted" if result.interrupted_by else "state not revalidated")
+            elif result is None and reached_network:
+                _leave(install, owner, "interrupted after its local phase")
+            elif not lock.held:
+                _leave(install, owner, "operations lock not held")
+            else:
+                restore_autovacuum(install, services.ready(install, services.PG))
+                services.start_chain(install, until=services.PG)
+                if pg_maintenance.read_journal(install.layout.state) is not None:
+                    _leave(install, owner, "autovacuum not shown restored after the start")
+                    raise WalShutdownError("autovacuum could not be shown restored: the block and the window stay")
+                write_block.revert(install, lock, owner)
+                window.close(owner, Event.REVERTED, lock=lock)
     finally:
         lock.release()
+
+
+def _leave(install: Install, owner: str, why: str) -> None:
+    from districom_ops import write_block
+
+    log.critical("wal_shutdown_left_blocked", extra={"operation": owner, "reason": why})
+    with contextlib.suppress(OSError, ValueError):
+        write_block._record(install).step(owner, "wal_shutdown_left_blocked", reason=why)
