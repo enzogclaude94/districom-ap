@@ -328,6 +328,53 @@ describe("Import detail", () => {
     );
   });
 
+  it("lets an admin give up a stuck job as interrupted, and nobody else sees it", async () => {
+    let job = salesJob({ id: 7, status: "processing", can_confirm: false, can_recover: true });
+    const api = mockApi("admin", {
+      "GET /imports/7": () => jsonResponse(200, job),
+      "POST /imports/7/recover": () => {
+        job = salesJob({
+          id: 7,
+          status: "failed",
+          failure_reason: "interrupted",
+          failure_detail: "La importación se interrumpió antes de terminar; no se escribió nada.",
+          can_confirm: false,
+          can_reprocess: true,
+        });
+        return jsonResponse(200, job);
+      },
+    });
+    renderWithQuery(<ImportDetailView jobId={7} />);
+    expect(await screen.findByText(/Lleva más de 30 minutos procesándose/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Dar por interrumpida" }));
+    expect(await screen.findByText(/se interrumpió antes de terminar/)).toBeInTheDocument();
+    expect(calls(api, "POST", "/imports/7/recover")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Dar por interrumpida" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reprocesar el archivo" })).toBeInTheDocument();
+  });
+
+  it("reprocesses a finished import as a new one to review, for an admin only", async () => {
+    push.mockClear();
+    const api = mockApi("admin", {
+      "GET /imports/8": () =>
+        jsonResponse(200, salesJob({ id: 8, status: "completed", can_confirm: false, can_reprocess: true })),
+      "POST /imports/8/reprocess": () => jsonResponse(201, salesJob({ id: 12, reprocess_of_job_id: 8 })),
+    });
+    renderWithQuery(<ImportDetailView jobId={8} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Reprocesar el archivo" }));
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/comercial/datos/importaciones/12"));
+    expect(calls(api, "POST", "/imports/8/reprocess")).toHaveLength(1);
+  });
+
+  it("offers no admin action to an operator", async () => {
+    mockApi("operator", {
+      "GET /imports/9": () => jsonResponse(200, salesJob({ id: 9, status: "completed", can_confirm: false })),
+    });
+    renderWithQuery(<ImportDetailView jobId={9} />);
+    expect(await screen.findByText("Resultado")).toBeInTheDocument();
+    expect(screen.queryByText("Acciones de administración")).not.toBeInTheDocument();
+  });
+
   it("shows a viewer the preview without any action", async () => {
     mockApi("viewer", { "GET /imports/3": () => jsonResponse(200, salesJob({ can_confirm: false })) });
     renderWithQuery(<ImportDetailView jobId={3} />);

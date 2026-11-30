@@ -106,6 +106,7 @@ def _detail(db: Session, user: User, job: ImportJob) -> ImportJobDetail:
         can_reprocess=entry is not None
         and job.status in ("completed", "completed_with_warnings", "failed", "cancelled")
         and has_module_access(user, entry.module_key, "admin"),
+        can_recover=service.can_recover(db, user, job),
     )
 
 
@@ -311,6 +312,16 @@ def confirm(
 @router.post("/{job_id}/cancel", response_model=ImportJobDetail, summary="Descartar el análisis")
 def cancel(job_id: int, db: DbSession, user: CurrentUser) -> ImportJobDetail:
     return _detail(db, user, service.cancel(db, user, job_id))
+
+
+@router.post(
+    "/{job_id}/recover",
+    response_model=ImportJobDetail,
+    summary="Dar por interrumpida una importación trabada",
+    description="Solo admin, y solo si lleva más de 30 minutos en `processing` sin que nadie tenga el lock del tipo.",
+)
+def recover(job_id: int, db: DbSession, user: CurrentUser) -> ImportJobDetail:
+    return _detail(db, user, service.recover_job(db, user, job_id))
 
 
 @router.post("/{job_id}/reprocess", response_model=ImportJobDetail, status_code=201, summary="Reprocesar el archivo")

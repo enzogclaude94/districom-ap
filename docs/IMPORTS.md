@@ -519,15 +519,7 @@ Alcance: solo `customer/STORE_SYS/customer`, en `sale_lines` y en `documents` (e
 
 Cómo se abre, se cuenta y se cierra cada código, y la pantalla Calidad: §7.1.
 
-**Reproceso:**
-- **Re‑resolver:** cada decisión sobre un mapping completa (o desvincula) sus hechos en la misma transacción (§6.4).
-- **Reprocesar un job** (solo admin):
-  - crea un job nuevo con `reprocess_of_job_id`;
-  - lee otra vez el archivo guardado con el lector y el adaptador actuales (ADR 014 §2.11 admite staging o archivo; F1.1b usa siempre el archivo, que nunca cambia, así un arreglo del lector también se aplica);
-  - aplica las mismas claves naturales (y §5.3 para ventas);
-  - el job original queda intacto.
-  - no aplica el chequeo de archivo idéntico (es la forma explícita de volver a aplicarlo).
-- **Recuperar:** `imports recover` pasa a `failed` (`interrupted`) un job que lleva más de 30 minutos en `processing` y cuyo tipo no tiene el lock tomado; uno que sigue confirmándose nunca se toca. Como era una transacción, no deja datos a medias.
+**Reproceso y recuperación:** contrato completo en §7.3 (F1.8).
 
 **`failure_reason`** (código estable; el texto para mostrar va en `failure_detail`):
 
@@ -538,7 +530,7 @@ Cómo se abre, se cuenta y se cierra cada código, y la pantalla Calidad: §7.1.
 | `type_not_detected`, `ambiguous_type` | Ningún tipo o más de uno supera el umbral: hay que elegir el tipo |
 | `header_mismatch` | El tipo elegido no coincide con los encabezados |
 | `missing_columns` | El adaptador no encuentra columnas requeridas (+ issue `platform.import.missing_columns`) |
-| `interrupted` | Lo marcó `imports recover` |
+| `interrupted` | Lo marcó `imports recover` o un admin desde la pantalla (§7.3) |
 | `adapter_contract_violation` | El adaptador no devolvió exactamente un resultado por cada fila escribible (`valid`, `warning`, `pending_resolution`): faltó alguna, sobró o se repitió. Rollback total; el log lleva solo tipo y contadores |
 | `unexpected_error` | Cualquier otra excepción; se loguea con `job_id`, nunca con valores |
 | otros del adaptador | Un error estructural propio del reporte (`StructuralError`), con su código |
@@ -687,6 +679,79 @@ Los demás códigos siguen como estaban: los de clientes los corrige el maestro 
 - **Productos:** son 281 y los 281 están sin categoría, porque el export real no trae rubro. Se clasifican a mano desde Maestros hasta que haya una fuente explícita.
 
 **Rendimiento** (copia descartable con 20.820 clientes sintéticos): primera página de clientes con código, zona y vendedor 10 ms; offset 20.000, 14 ms; búsqueda por nombre o código 16–17 ms; filtro por zona 13 ms; historia 4 ms; vendedores 10 ms. Sin índices nuevos.
+
+### 7.3 Reproceso, recuperación y estados del job (F1.8)
+
+**Tres operaciones distintas:**
+
+| Operación | Qué es | Quién | Control de duplicado |
+|---|---|---|---|
+| **Reimport** | Subir un archivo (el mismo u otro) | operator | Sí: misma identidad (§5.1) → `duplicate`, sin escribir |
+| **Replace** | Lo que hace una importación sobre datos ya cargados: ventas reemplaza días (§5.3), AXUM reemplaza no compras si un admin lo decide (§5.4), un maestro actualiza y cierra vigencias (§5.2) | según el tipo; las decisiones, admin | — |
+| **Reprocess** | Un job nuevo sobre el **mismo archivo guardado**, leído con el lector y el adaptador actuales | admin del módulo | No: es la forma explícita de volver a aplicarlo |
+
+**Reprocesar:**
+- **Se parte de un job terminado:** `completed`, `completed_with_warnings`, `failed` o `cancelled`. No se reprocesa uno `pending` ni `processing` (409 `import_job_not_final`), ni uno `duplicate`: se reprocesa el original.
+- **Un job abierto por archivo y tipo:** si ese archivo ya tiene un job `pending` o `processing` del mismo tipo, el reproceso responde 409 `import_file_in_progress`. Así dos reprocesos no se aplican dos veces.
+- **Lo que hereda y lo que guarda:**
+  - hereda las declaraciones del original (fecha de la foto, scope);
+  - guarda `reprocess_of_job_id`;
+  - audita `platform.import.reprocessed`.
+- **El job original no cambia.**
+- **Pasa por todo lo de una importación:** análisis read-only, preview, confirmación de un operator o admin, el lock del tipo, una transacción y rollback total ante fallo.
+- **No reinterpreta historia en silencio:** cada tipo aplica sus reglas, como si el archivo llegara de nuevo.
+
+| Tipo | Qué hace el reproceso | Probado en |
+|---|---|---|
+| Maestro de clientes | Misma foto → filas `unchanged`. Respeta genérico y activo, y las asignaciones no suman historia. Una foto **anterior** a la última aplicada falla con `snapshot_out_of_order` y no escribe | `test_reprocess_contract.py` |
+| Maestro de artículos | Misma foto → `unchanged`. Respeta categoría y lo demás canónico, y no suma precios | ídem |
+| Comprobantes | Cada comprobante ya cargado es fila `duplicate` (misma clave). Uno cambiado es `rejected` + `document.changed`; nunca se pisa | ídem |
+| Ventas | Reemplaza los mismos días según §5.3: las líneas anteriores pasan a `SUPERSEDED`, nunca se borran | ídem |
+| AXUM | Se superpone consigo mismo → `blocked`: un admin decide `replace` o `additional` (§5.4) | ídem |
+
+**Qué se recalcula al reprocesar:**
+- la lectura y la validación del archivo, con las reglas de hoy (un arreglo del lector o del adaptador se aplica);
+- la resolución por mappings **confirmados** de hoy (un cliente o vendedor vinculado después; un producto que el maestro conoce ahora);
+- los issues de calidad, por su ciclo de vida (§7.1).
+
+**Qué NO se recalcula:**
+- las decisiones de personas: flags de clientes, lo canónico de productos, configuración de zonas, clasificación de comprobantes y categorías de motivos;
+- las decisiones de mappings;
+- la historia: vigencias cerradas, líneas y eventos `SUPERSEDED`, y los jobs anteriores con su staging;
+- los otros tipos: reprocesar ventas no toca maestros ni AXUM;
+- nada por similitud de nombres (§6).
+
+**Idempotencia:** reprocesar dos veces el mismo archivo da el mismo estado canónico vigente.
+- **Maestros y comprobantes:** el segundo no cambia nada.
+- **Ventas y AXUM:** la vez anterior queda `SUPERSEDED`.
+
+**Recuperación ante fallo** (ningún job queda sin salida; `test_imports_recovery.py`):
+
+| Falla | Estado del job | Qué quedó escrito | Salida |
+|---|---|---|---|
+| El lector no puede leer el archivo, o falla sin control | `failed` (`unreadable_file`, `unsupported_format`…, o `unexpected_error`) | nada; el original guardado | subir otro archivo (o el mismo, si se arregló el lector, con reproceso) |
+| El adaptador falla al analizar | `failed` (`unexpected_error` o el `StructuralError` del adaptador) | nada | ídem |
+| El staging falla a la mitad | `failed` (`unexpected_error`) | nada: el staging es una transacción | ídem |
+| Falla la confirmación (excepción, `StructuralError`, contrato de outcomes inválido) | `failed` | nada canónico: una transacción con rollback total | volver a subir el archivo (no es `duplicate`: solo cuenta un job completado) o reprocesar el job fallido |
+| No se consigue el lock del tipo en 60 s | vuelve a `pending` (409 `import_in_progress`) | nada | confirmar de nuevo |
+| Falta la decisión de un admin | sigue `pending` (409 `import_decision_required`) | nada | un admin decide o alguien cancela |
+| El proceso murió con el job `processing` | `processing` | nada (la escritura era una transacción) | **«Dar por interrumpida»** en la pantalla (admin del módulo, `POST /imports/{id}/recover`) o `imports recover` (CLI) → `failed` (`interrupted`). Solo después de 30 minutos sin cambios y con el lock del tipo libre: una confirmación en curso nunca se marca |
+
+Un reintento es seguro. Lo que falló no escribió nada, el archivo idéntico solo es `duplicate` frente a un job **completado**, y el reproceso tiene un único job abierto por archivo.
+
+**Estados de `import_jobs`:**
+
+| Estado | Cómo se entra | Qué significa | Acciones | Cómo se sale | Terminal |
+|---|---|---|---|---|---|
+| `processing` | al subir (detecta y analiza), al reprocesar, al confirmar (escribe) | hay un proceso trabajando | ninguna; a los 30 min sin cambios, un admin la da por interrumpida | `pending`, `failed`, `duplicate`, `completed*` o, si el proceso murió, `failed` (`interrupted`) | no |
+| `pending` | el análisis terminó | staging listo, nada canónico | confirmar (operator), decidir (admin, si está bloqueado), cancelar (operator) | `processing` → resultado; `cancelled` | no |
+| `completed` | la confirmación escribió sin avisos | escrito | ver, reprocesar (admin) | — | sí |
+| `completed_with_warnings` | la confirmación escribió con filas rechazadas, repetidas, pendientes o con avisos | escrito; lo no escrito está en staging y en Calidad | ver, reprocesar (admin) | — | sí |
+| `failed` | cualquier falla (tabla de arriba) | nada escrito; `failure_reason` y `failure_detail` | ver, reprocesar (admin), volver a subir | — | sí |
+| `duplicate` | misma identidad que un job completado, al subir o bajo el lock al confirmar | nada escrito; `duplicate_of_job_id` | ver el original | — | sí |
+| `cancelled` | un operator descartó el análisis | nada escrito | reprocesar (admin), volver a subir | — | sí |
+
+No hay otro estado (CHECK `import_jobs.status`), y los terminales nunca cambian.
 
 ## 8. Permisos (D‑I)
 

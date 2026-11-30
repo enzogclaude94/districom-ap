@@ -26,6 +26,8 @@ JOB_STATUSES = ("pending", "processing", "completed", "completed_with_warnings",
 # A job in one of these wrote everything it will ever write (or nothing): it never changes again.
 FINAL_STATUSES = ("completed", "completed_with_warnings", "failed", "duplicate", "cancelled")
 COMPLETED_STATUSES = ("completed", "completed_with_warnings")
+# A job in one of these may still write: at most one per file and type for a reprocess (F1.8).
+OPEN_STATUSES = ("pending", "processing")
 
 
 def _in(column: str, values: tuple[str, ...]) -> str:

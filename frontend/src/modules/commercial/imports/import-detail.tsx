@@ -3,6 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, ArrowLeft, CheckCircle2, Loader2, ShieldAlert } from "lucide-react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useId, useState } from "react";
 
 import { ErrorState } from "@/components/common/error-state";
@@ -514,6 +515,8 @@ export function ImportDetailView({ jobId }: { jobId: number }) {
         </p>
       )}
 
+      <AdminActions detail={detail} />
+
       {done && (
         <Card>
           <CardHeader>
@@ -572,5 +575,69 @@ export function ImportDetailView({ jobId }: { jobId: number }) {
         </Card>
       )}
     </>
+  );
+}
+
+/**
+ * What an admin of the module can do to get a job out of a dead end (F1.8, docs/IMPORTS.md §7.3): give a job that
+ * stopped `processing` 30 minutes ago up as interrupted (nothing was written), and read a finished one's stored file
+ * again as a new import that still has to be confirmed.
+ */
+function AdminActions({ detail }: { detail: ImportJobDetail }) {
+  const router = useRouter();
+  const queryClient = useQueryClient();
+  const recover = useMutation({
+    mutationFn: () => importsApi.recover(detail.id),
+    onSuccess: (job) => {
+      queryClient.setQueryData([...importsQueryKey, "job", detail.id], job);
+      void queryClient.invalidateQueries({ queryKey: importsQueryKey });
+    },
+  });
+  const reprocess = useMutation({
+    mutationFn: () => importsApi.reprocess(detail.id),
+    onSuccess: (job) => {
+      void queryClient.invalidateQueries({ queryKey: importsQueryKey });
+      router.push(importHref(job.id));
+    },
+  });
+  if (!detail.can_recover && !detail.can_reprocess) return null;
+  const error = recover.error ?? reprocess.error;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Acciones de administración</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        {detail.can_recover && (
+          <div className="space-y-2">
+            <p>
+              Lleva más de 30 minutos procesándose y nadie la está confirmando: el proceso se cortó. Si la das por
+              interrumpida queda fallida, sin nada cargado, y podés volver a subir el archivo o reprocesarlo.
+            </p>
+            <Button variant="secondary" size="sm" disabled={recover.isPending} onClick={() => recover.mutate()}>
+              {recover.isPending && <Loader2 className="size-4 animate-spin" aria-hidden />}
+              Dar por interrumpida
+            </Button>
+          </div>
+        )}
+        {detail.can_reprocess && (
+          <div className="space-y-2">
+            <p className="text-muted-foreground">
+              Reprocesar lee de nuevo el archivo guardado con las reglas actuales y crea una importación nueva, que hay
+              que revisar y confirmar. Esta queda como está.
+            </p>
+            <Button variant="secondary" size="sm" disabled={reprocess.isPending} onClick={() => reprocess.mutate()}>
+              {reprocess.isPending && <Loader2 className="size-4 animate-spin" aria-hidden />}
+              Reprocesar el archivo
+            </Button>
+          </div>
+        )}
+        {error && (
+          <p role="alert" className="text-danger">
+            {error instanceof ApiError ? error.message : "No se pudo completar la acción."}
+          </p>
+        )}
+      </CardContent>
+    </Card>
   );
 }
