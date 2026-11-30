@@ -770,7 +770,7 @@ Lo que estaba en `main` (`274ad4d`) antes de la revisión:
    **Precisiones de la implementación (PR #98, `districom_ops/wal_shutdown.py`):**
    - **No corre SQL después del corte.** El `CHECKPOINT`, el punto de restauración y `pg_switch_wal()` van en una sola sesión, y la espera del archivado mira el archivo en `repo1`. Motivo: con sumas de control, la primera lectura de una página después de un checkpoint escribe `FPI_FOR_HINT`, y una sesión nueva lee el catálogo; se observó en PostgreSQL 16 y 17 mientras se desarrollaba. El `CHECKPOINT` previo evita, además, que un checkpoint por tiempo caiga entre el corte y el apagado.
    - **El apagado escribe WAL propio.** Con el archivado activo y WAL desde el corte (por ejemplo, el `RUNNING_XACTS` del background writer), el apagado hace un `XLOG/SWITCH` antes de su `CHECKPOINT_SHUTDOWN`. Ese segmento queda archivado y puede desaparecer de `pg_wal`, así que el WAL posterior al corte se lee del servidor o de su copia en `repo1` (si están las dos, deben ser iguales). El informe separa los registros del apagado (`shutdown`), los de control permitidos (`control`) y los incompatibles.
-   - **Orden: `repo2` después del apagado.** Cambia el paso 2 del diseño original, y es una decisión a revisar. El conjunto que se verifica en `repo2` se fija antes del apagado y no cambia por apagar. Así PostgreSQL corre lo mínimo después del corte (sin checkpoints por tiempo, sin `archive_timeout`, sin autovacuum mientras dura la subida) y la lista cerrada no necesita ampliarse.
+   - **Orden: `repo2` después del apagado.** Cambia el paso 2 del diseño original; **Enzo lo aprobó el 2026-11-30**. El conjunto que se verifica en `repo2` se fija antes del apagado y no cambia por apagar. Así PostgreSQL corre lo mínimo después del corte (sin checkpoints por tiempo, sin `archive_timeout`, sin autovacuum mientras dura la subida) y la lista cerrada no necesita ampliarse.
    - **Conjunto fijo.** Va desde el backup base más nuevo hasta el segmento del corte, más los `.history` de la historia; se verifica por contenido en los dos repositorios. Lo que va desde el backup base más antiguo hasta el más nuevo se controla por continuidad (presencia y tamaño): su contenido lo verificó el cierre de su día, y la descarga completa queda para C7.
    - **Referencia de cada archivo.** Es el archivo del servidor mientras el servidor lo tiene; si ya no lo tiene, la copia de `repo1`. Si `repo1` no verifica, no se hace el push a `repo2`, y `repo2` se comprueba igual, por separado.
    - **El punto de restauración del día es `districom-c10-<fecha>-<operación>`.** Se verifica que el segmento archivado del corte termine con él y con el switch.
@@ -782,6 +782,35 @@ Lo que estaba en `main` (`274ad4d`) antes de la revisión:
      - la carpeta de diagnóstico crece unos 16 MB por cierre: limpiarla es de C8 o C11;
      - para re-verificar la evidencia al arrancar, el supervisor necesita leer las copias que lista (en `repo1` y en `state\wal-shutdown\`), y hoy no tiene ese permiso: la recuperación automática quedaría bloqueada, que es el lado seguro. Lo resuelve C11;
      - C10 no prueba que las copias restauren: eso es C7.
+
+   **Revisión de Enzo del 2026-11-30 (PR #98):**
+   - **Garantías exactas de WAL por repositorio.** Lo que cubre `repo2` y lo que cubre la verificación del apagado son **garantías distintas, no equivalentes**:
+     - **`repo1`, conjunto fijo** (desde el inicio del backup base más nuevo hasta el segmento del corte, más los `.history`): cada archivo está y está entero. Su SHA‑256 coincide con el del servidor **solo para los archivos que el servidor todavía tiene en `pg_wal`** (`compared_with_server`); para el resto, la copia de `repo1` es la referencia y no se compara con nada independiente. El segmento archivado del corte se lee con `pg_waldump` y termina con este punto de restauración y este switch.
+     - **`repo1`, segmentos anteriores** (desde el backup base más antiguo): presencia y tamaño, sin contenido.
+     - **`repo2`, conjunto fijo:** se descarga, se descifra y coincide por SHA‑256 con la referencia. **El conjunto remoto certificado llega hasta el LSN de corte**, y nada más.
+     - **`repo2`, segmentos anteriores:** presencia y tamaño según el listado del remoto. Los backups base de `repo2` se suben pero C10 no los verifica.
+     - **El WAL del apagado** (lo posterior al segmento del corte: `RUNNING_XACTS`, el `SWITCH` y el `CHECKPOINT_SHUTDOWN`) se verifica **por separado**: `pg_waldump` y `pg_controldata` sobre el servidor, o sobre `repo1` si el apagado ya lo archivó (y si están las dos copias, deben ser iguales). Prueba que **después del corte no se escribió nada más que el apagado**. No prueba que ese WAL esté fuera del equipo: el segmento del `CHECKPOINT_SHUTDOWN` queda incompleto, no se archiva hasta el próximo arranque y **`repo2` nunca lo certifica**. Para recuperar hasta el corte no hace falta.
+   - **Lo que C7 deberá exigir para demostrar la recuperabilidad:**
+     - restaurar **solo desde `repo2`** (y, aparte, solo desde `repo1`) el backup base más nuevo y el conjunto fijo, con `recovery_target_name` igual al punto de restauración del día (o el LSN de corte), y comprobar que los datos coinciden con una marca escrita antes del corte;
+     - verificar el contenido del backup base en `repo2` (su manifiesto o `pg_verifybackup`), que C10 no verifica;
+     - verificar por contenido los segmentos anteriores de `repo2` si se promete restaurar desde el backup base más antiguo (C10 solo mira presencia y tamaño);
+     - una restauración que cruce un cambio de timeline con su `.history`;
+     - que no se necesite nada posterior al corte (el WAL del apagado no está en `repo2`), y el tiempo real de la restauración.
+   - **Lo que C11 deberá exigir para aceptar el cierre:**
+     - C10 en PASS con los dos repositorios. Si `repo2` da FAIL, la política es de C11 (D2); C10 no decide nada más;
+     - la evidencia aceptada por C9‑B (`evidence_problems` al guardarla y `verify_evidence` al usarla) y el paso a `closed_complete` con `complete()`;
+     - no tocar `pg_wal` entre el cierre y el próximo arranque: el WAL del apagado solo vive ahí y en `repo1`;
+     - que el supervisor pueda leer las copias que lista la evidencia (hoy no puede: riesgo ya anotado);
+     - la configuración de autovacuum restaurada antes de habilitar las escrituras, si se aprueba el protocolo (abajo).
+   - **`operations.lock` durante C10 (implementado, sin cambiar el contrato).** C10 sigue reteniendo el lock de punta a punta, como manda C9‑A. Antes, cada llamada a rclone tenía 6 h de tope, y había una llamada para el push, una por tanda de 32 descargas y una para el listado: más de 18 h sin red. Ahora **todo el paso de `repo2` tiene un solo tope**, `REPO2_SECONDS` = 1800 s, que cuenta desde la primera llamada. Además:
+     - rclone recibe sus propios tiempos de red (`--contimeout 30s`, `--timeout 120s`, 2 reintentos);
+     - al llegar al tope, o ante cualquier interrupción de C10 (Ctrl+C o un error), **se mata rclone con todos sus procesos hijos** (`taskkill /T`);
+     - la salida va a archivos y no a pipes, para que ningún proceso suelto deje a C10 esperando;
+     - los archivos que no se llegaron a bajar figuran como «no verificados por el tope», nunca como «faltantes»;
+     - el resultado es FAIL con ese motivo (D2).
+
+     Tope del lock: el bloqueo (60 + 15 s), el corte, el archivado (300 s), el apagado (300 s), las herramientas locales (con tope propio de 600 s cada una), `repo2` (1800 s) y el rearranque (180 s). En la práctica son unos minutos más la transferencia. **Un `services stop` durante C10 no espera a la red:** se rechaza en `LOCK_SECONDS` (10 s), nombra a `wal_verify_shutdown` como dueño del lock y no detiene nada. Se puede repetir y funciona, a más tardar, cuando C10 termina. Lo prueban `tests/test_c10_repo2_limits.py` (C10‑U) y, en Windows real, la prueba de C10‑5 con `repo2` colgado.
+   - **Pendiente de aprobación (no implementado):** que C10 suelte `operations.lock` durante `repo2` y que un `services stop` lo pueda interrumpir; y el protocolo de autovacuum. Las propuestas están en `PROPUESTA_W2C10_LOCK_Y_AUTOVACUUM.md`, en los archivos del proyecto (servidor).
 
 ### C11. Cierre seguro de jornada
 

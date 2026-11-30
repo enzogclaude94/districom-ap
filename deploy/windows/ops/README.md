@@ -235,6 +235,10 @@ Pruebas:
    - Ni el éxito de la subida ni los metadatos cuentan como evidencia.
    - Si el remoto es inalcanzable o no verifica, da FAIL con su motivo. C10 no inventa un modo degradado ni decide el apagado (C11).
 
+**Garantías por repositorio** (Enzo, 2026-11-30): `repo2` certifica por contenido el conjunto fijo, es decir, **el WAL hasta el LSN de corte**. El WAL del apagado se verifica **por separado**, con `pg_waldump` y `pg_controldata` sobre el servidor o `repo1`. Esa verificación prueba que después del corte no hubo más que el apagado, no que ese WAL esté fuera del equipo. No son garantías equivalentes. El detalle, con lo que exigirán C7 y C11, está en `docs/WINDOWS_W2C_PLAN.md` §C10.
+
+**Tope de `repo2`:** todo el paso (el push, las descargas y el listado) tiene un tope de `REPO2_SECONDS` (1800 s), y rclone tiene además sus propios tiempos de red. Al llegar al tope, o si C10 se interrumpe, rclone se mata con todos sus procesos hijos y el resultado es FAIL con ese motivo. C10 retiene `operations.lock` todo el tiempo (contrato de C9‑A): un `services stop` durante C10 no espera a la red, sino que se rechaza en 10 s y nombra a `wal_verify_shutdown`.
+
 Resultados **separados** por chequeo (`cut`, `repo1`, `shutdown`, `wal_after_cut`, `controldata` y `repo2`). Quedan en `state\wal-shutdown\<operación>-<hora>\`, que solo leen los administradores (regla de C3), con este contenido:
 - `result.json`;
 - el conjunto fijo;
@@ -252,7 +256,7 @@ Resultados **separados** por chequeo (`cut`, `repo1`, `shutdown`, `wal_after_cut
 Devuelve 0 con PASS, 1 con FAIL y 2 si no empezó. **Nunca apaga Windows** y no repara un FAIL: el diagnóstico queda.
 
 Pruebas:
-- `tests/test_c10_units.py` (C10‑U), sin PostgreSQL;
+- `tests/test_c10_units.py` y `tests/test_c10_repo2_limits.py` (C10‑U), sin PostgreSQL. El segundo usa un sustituto de rclone que se cuelga o responde;
 - `backups_tests/test_wal_shutdown_c10.py` (C10‑1 a C10‑10), con el servicio real de PostgreSQL 17.6, `repo1` y un `repo2` cifrado, en el job «Windows backups (W2-C6)». Tiene su propio informe, `w2c10-results`.
 
 **PENDIENTE, nunca PASS:**

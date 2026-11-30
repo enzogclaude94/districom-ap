@@ -15,8 +15,15 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). C
   - **repo2:** push sincrónico, solo si `repo1` verificó, y después descarga del remoto cifrado y comparación por SHA‑256.
   - **Resultados** separados por chequeo, en `state\wal-shutdown\`, que solo leen los administradores (regla nueva de C3). La evidencia de un PASS es la que verifica C9‑B. PostgreSQL queda detenido.
 - **`districom-ops wal verify-shutdown --reason …`**: comando de prueba de administrador. Corre en su propia ventana y su propio bloqueo y después deja todo como estaba. Nunca apaga Windows.
+- **Revisión de Enzo del 2026-11-30:**
+  - se aprueba el orden con `repo2` después del apagado;
+  - se documentan las garantías exactas: `repo2` certifica el WAL hasta el LSN de corte, y el WAL del apagado se verifica por separado, sin que sean garantías equivalentes. También se documenta lo que exigirán C7 y C11;
+  - **`repo2` tiene un tope único** (`REPO2_SECONDS` = 1800 s) para el push, las descargas y el listado, y rclone tiene sus propios tiempos de red. Al llegar al tope, o si C10 se interrumpe, rclone se mata con todos sus hijos y el resultado es FAIL con ese motivo. Antes, con la red colgada, `operations.lock` podía quedar tomado más de 18 h;
+  - el contrato de C9‑A no cambia: un `services stop` durante C10 se rechaza en 10 s nombrando a C10 y nunca espera a la red;
+  - la liberación de `operations.lock` durante `repo2` y el protocolo de autovacuum quedan propuestos, sin implementar.
 - **Pruebas:**
-  - C10‑U (unitarias) y 13 mutaciones detectadas;
+  - C10‑U (unitarias, incluidas las del tope de `repo2` con un sustituto de rclone) y 18 mutaciones detectadas;
+  - C10‑5 en Windows real con `repo2` colgado y un `services stop` en paralelo;
   - C10‑1 a C10‑10 con el servicio real de PostgreSQL 17.6 en el job «Windows backups (W2-C6)», con un informe propio (`w2c10-results`).
 - **PENDIENTE:**
   - Windows 11 Pro y discos reales;
