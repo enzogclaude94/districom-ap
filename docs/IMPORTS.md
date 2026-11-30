@@ -678,6 +678,7 @@ Los demás códigos siguen como estaban: los de clientes los corrige el maestro 
   - el servicio lo limpia y rechaza el que solo tiene espacios, con 422 `reason_required`;
   - una edición sin motivo no cambia nada.
 - **Auditoría:** el motivo queda en `after.reason` del evento existente, como antes. Nunca va a logs.
+- **Estado auditado completo:** toda propiedad que Maestros puede editar forma parte del `before`/`after` con que se decide y se registra el evento. Eso incluye la descripción de listas y reglas, y el orden de las categorías. Un cambio de solo uno de esos campos se audita.
 - **Ya lo exigían y siguen igual:** cliente, producto, configuración de zona, tipo de comprobante y lista del maestro de artículos.
 - **Altas sin motivo:** crear categoría, familia, lista, regla o categoría de motivo no lo pide. Quedan auditadas como `created`, y los formularios de alta no tienen el campo.
 

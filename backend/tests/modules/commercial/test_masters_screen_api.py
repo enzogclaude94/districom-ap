@@ -581,6 +581,43 @@ def test_every_edit_of_an_existing_master_requires_a_reason(  # type: ignore[no-
     assert any('"reason": "Pedido por Enzo"' in a for a in audits)
 
 
+@pytest.mark.parametrize(
+    ("kind", "change"),
+    [
+        ("price_list", {"description": "Solo la descripción"}),
+        ("zone_rule", {"description": "Solo la descripción"}),
+        ("category", {"sort_order": 7}),
+    ],
+)
+def test_a_change_of_only_one_editable_field_is_saved_and_audited(  # type: ignore[no-untyped-def]
+    sign_in, world: dict[str, Any], db: Session, kind: str, change: dict[str, Any]
+) -> None:
+    """Every field Maestros can edit is part of the audited state: a change of only a list's or a rule's description,
+    or of only a category's order, is saved and writes its `updated` event with before, after and the reason."""
+    client = sign_in("boss", "admin")
+    read, method, path, _, event = _editable(client, db, kind)
+    ((field, value),) = change.items()
+    row_id = int(path.split("/")[2])
+    previous = next(r for r in items(client, read) if r["id"] == row_id)
+    assert previous[field] != value
+    done = client.request(
+        method,
+        f"{API}{path}",
+        json={**change, "reason": "Solo este campo", "expected_updated_at": previous["updated_at"]},
+    )
+    assert done.status_code == 200, done.text
+    assert next(r for r in items(client, read) if r["id"] == row_id)[field] == value
+    payloads = db.scalars(
+        text("SELECT payload FROM audit_events WHERE event_type = :e AND entity_id = :id ORDER BY id"),
+        {"e": event, "id": str(row_id)},
+    ).all()
+    assert payloads, "the change wrote no audit event"
+    last = payloads[-1]
+    assert last["before"][field] == previous[field]
+    assert last["after"][field] == value
+    assert last["after"]["reason"] == "Solo este campo"
+
+
 def test_calidad_links_each_fixable_issue_to_its_exact_master(sign_in, world: dict[str, Any], db: Session) -> None:  # type: ignore[no-untyped-def]
     reason, _ = config.ensure_reason(db, "AXUM", "MOTIVO SINTETICO")
     db.commit()

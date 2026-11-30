@@ -335,6 +335,7 @@ def _rule_state(rule: ZoneClassificationRule) -> dict[str, Any]:
         "requires_visit": rule.requires_visit,
         "weekdays": list(rule.weekdays),
         "active": rule.active,
+        "description": rule.description,
     }
 
 
@@ -416,6 +417,7 @@ def _list_state(row: PriceList) -> dict[str, Any]:
         "kind": row.kind,
         "commercially_relevant": row.commercially_relevant,
         "active": row.active,
+        "description": row.description,
     }
 
 
@@ -494,6 +496,7 @@ def _category_state(row: ProductCategory) -> dict[str, Any]:
         "default_product_kind": row.default_product_kind,
         "default_analytics_eligible": row.default_analytics_eligible,
         "parent_id": row.parent_id,
+        "sort_order": row.sort_order,
         "active": row.active,
     }
 

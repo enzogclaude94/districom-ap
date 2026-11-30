@@ -19,6 +19,7 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). C
   - El motivo queda en la auditoría del evento existente.
   - Crear sigue sin pedir motivo (D3).
   - Cambio de contrato: un consumidor de la API que editaba sin `reason` ahora recibe 422. La pantalla ya lo enviaba siempre.
+- **Auditoría completa de lo editable:** cambiar solo la descripción de una lista o de una regla, o solo el orden de una categoría, se guardaba sin evento. Ahora esos campos forman parte del estado auditado y generan su evento `updated` con el motivo.
 - **Datos reales:** el maestro de clientes tiene 820 (los ~408 son los clientes con ventas en octubre). Los 281 productos están sin categoría porque el export no trae rubro; se clasifican en Maestros.
 
 ### Changed — F1.6 cerrada
