@@ -13,6 +13,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -30,13 +31,23 @@ from districom_backup.restore import RestoreStatus, archive_command, restore
 
 from backups_tests.conftest import metrics
 from backups_tests.test_c6_backups import app_sql, start, wait_result
-from districom_ops import backup_tasks, database, services, tasklock, winservice, write_block
+from districom_ops import (
+    backup_tasks,
+    database,
+    pg_maintenance,
+    safety,
+    services,
+    tasklock,
+    wal_phase,
+    winservice,
+    write_block,
+)
 from districom_ops import wal_shutdown as ws
 from districom_ops.maintenance import open_stopping_tasks
-from districom_ops.oplock import OperationLock
+from districom_ops.oplock import LockBusy, OperationLock
 from districom_ops.oplog import Event, Kind, OperationsLog
-from services_tests.test_c2_services import CTX, ROOT, cli, superuser_sql, wait_until
-from tests.test_c10_repo2_limits import alive, pids, stand_in
+from services_tests.test_c2_services import CONFIG, CTX, ROOT, cli, superuser_sql, wait_until
+from tests.test_c10_repo2_limits import STAND_IN, alive, pids, stand_in
 
 STATE = ROOT / "state"
 LAB = Path(os.environ.get("DISTRICOM_C10_LAB", r"C:\c10-lab"))
@@ -110,6 +121,7 @@ def blocked(reason: str, *, block: bool = True) -> Iterator[tuple[Any, Operation
         yield inst, lock, owner
     finally:
         try:
+            ws.restore_autovacuum(inst, database.ready(inst))  # what the trial does before its start
             services.start_chain(inst, until=services.PG)
             if block:
                 write_block.revert(inst, lock, owner)
@@ -196,36 +208,18 @@ def test_the_evidence_of_a_pass_is_the_one_c9b_verifies_against_the_stopped_clus
     metrics["C10-1 evidencia verificada por C9-B"] = {k: v for k, v in (result.evidence or {}).items() if k != "copies"}
 
 
-@contextmanager
-def autovacuum_off() -> Iterator[None]:
-    """``autovacuum = off`` (``postgresql.auto.conf``: no WAL) with no worker left, and back to the default after
-    the shutdown and restart of the test."""
-    superuser_sql("ALTER SYSTEM SET autovacuum = off")
-    superuser_sql("SELECT pg_reload_conf()")
-    try:
-        wait_until(lambda: superuser_sql("SHOW autovacuum") == "off", 30, "autovacuum is still on")
-        workers = "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'autovacuum worker'"
-        wait_until(lambda: superuser_sql(workers) == "0", 300, "an autovacuum worker is still running")
-        yield
-    finally:
-        if not database.ready(install()):
-            cli("services", "start", check=False)
-        superuser_sql("ALTER SYSTEM RESET autovacuum")
-        superuser_sql("SELECT pg_reload_conf()")
-        wait_until(lambda: superuser_sql("SHOW autovacuum") == "on", 30, "autovacuum is still off")
-
-
 @pytest.mark.criterion("C10-8")
 def test_the_allowed_list_is_exactly_what_postgresql_17_6_writes_after_the_cut_and_at_shutdown() -> None:
     assert superuser_sql("SHOW server_version").startswith("17.6"), superuser_sql("SHOW server_version")
     # 25 s after the cut: the background writer logs its snapshot (every 15 s after WAL activity), and then the
     # shutdown switches segment (archiving on, WAL since the cut) before its checkpoint.
-    # Autovacuum is off for this test only: in the first CI run of C10 a worker vacuumed between the cut and the
-    # shutdown (Heap2/PRUNE_VACUUM_*, Btree/VACUUM, XLOG/FPI_FOR_HINT...) and C10 failed, as it must (D3). That is
-    # a finding for C7, not a reason to widen the list; here the test needs the baseline of PostgreSQL itself.
-    with autovacuum_off():
-        result = run("prueba C10-8", ws.Hooks(after_cut=lambda: time.sleep(25)))
+    # In the first CI run of C10 an autovacuum worker vacuumed between the cut and the shutdown (Heap2/PRUNE_*,
+    # Btree/VACUUM, XLOG/FPI_FOR_HINT...) and C10 failed, as it must (D3). The list is not widened: C10 itself
+    # suspends autovacuum before the cut (pg_maintenance, Enzo 2026-11-30), so the baseline is PostgreSQL's own.
+    result = run("prueba C10-8", ws.Hooks(after_cut=lambda: time.sleep(25)))
     assert result.passed, summary(result)
+    assert result.checks["autovacuum"] == {"ok": True, "problems": [], "suspended": True, "file_removed": True}
+    assert superuser_sql("SHOW autovacuum") == "on"
     seen = {(r["rmgr"], r["type"]) for r in result.checks["wal_after_cut"]["records"]}
     assert seen == ws.ALLOWED, seen
     categories = result.checks["wal_after_cut"]["by_category"]
@@ -442,13 +436,12 @@ def test_an_unreachable_repo2_fails_with_its_reason_and_c10_decides_nothing_more
 
 
 @pytest.mark.criterion("C10-5")
-def test_a_hung_repo2_ends_at_its_time_limit_and_a_stop_meanwhile_is_refused_at_once(
+def test_a_hung_repo2_ends_at_its_time_limit_without_the_operations_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review of PR #98 (Enzo, 2026-11-30): repo2 hangs (a stand-in for rclone that never answers). C10 holds the
-    operations lock (the contract of C9-A, unchanged): a ``services stop`` meanwhile is refused within its lock
-    wait and names C10, never waits on the network; C10 kills the transfer at its time limit, fails with that
-    reason (D2) and gives everything back."""
+    """Review of PR #98: repo2 hangs (a stand-in for rclone that never answers). Since the design approved on
+    2026-11-30 C10 verifies repo2 with backup.lock only; the transfer is killed at its time limit with every
+    process it started, the final phase gets the lock back and C10 fails with that reason (D2)."""
     real = ws.target_for
     limit = 25
 
@@ -456,24 +449,21 @@ def test_a_hung_repo2_ends_at_its_time_limit_and_a_stop_meanwhile_is_refused_at_
         return replace(real(install_, diagnostics), remote=stand_in(tmp_path, limit), repo2_seconds=limit)
 
     monkeypatch.setattr(ws, "target_for", hung)
-    stop: dict[str, Any] = {}
+    seen: dict[str, Any] = {}
 
-    def stop_while_hung() -> None:
+    def look() -> None:
         wait_until(lambda: (tmp_path / "pids").exists(), 900, "repo2 never started")
-        started = time.monotonic()
-        stop["answer"] = cli("services", "stop", check=False)
-        stop["seconds"] = time.monotonic() - started
+        seen["phase"] = wal_phase.network_phase(STATE)
+        seen["lock_free"] = lock_free()
 
-    thread = threading.Thread(target=stop_while_hung, daemon=True)
+    thread = threading.Thread(target=look, daemon=True)
     thread.start()
-    started = time.monotonic()
     result = run("prueba C10-5 repo2 colgado")
-    elapsed = time.monotonic() - started
     thread.join(60)
-    assert stop["answer"].returncode != 0, stop["answer"].stdout
-    assert ws.TASK in stop["answer"].stdout + stop["answer"].stderr
-    assert stop["seconds"] < 60, stop["seconds"]
-    for name in ("cut", "repo1", "shutdown", "wal_after_cut", "controldata"):
+    assert seen["phase"] is not None, seen
+    assert seen["phase"]["phase"] == "repo2", seen
+    assert seen["lock_free"], "operations.lock was held during repo2"
+    for name in ("cut", "repo1", "shutdown", "wal_after_cut", "controldata", "autovacuum", "final"):
         assert result.checks[name]["ok"], summary(result)
     problems = result.checks["repo2"]["problems"]
     assert any(f"repo2's time limit of {limit} s was reached" in p for p in problems), problems
@@ -482,8 +472,7 @@ def test_a_hung_repo2_ends_at_its_time_limit_and_a_stop_meanwhile_is_refused_at_
     assert result.evidence is None
     assert not any(alive(p) for p in pids(tmp_path)), "the hung transfer outlived C10"
     back_to_normal()
-    metrics["C10-5 repo2 colgado"] = {**summary(result), "C10 (s)": round(elapsed),
-                                      "services stop rechazado en (s)": round(stop["seconds"], 1)}  # fmt: skip
+    metrics["C10-5 repo2 colgado"] = summary(result)
 
 
 @pytest.mark.criterion("C10-6")
@@ -654,3 +643,337 @@ def test_c10_does_not_start_without_its_block_with_a_live_request_or_with_a_heav
         assert record.incomplete  # still the window's operation; C10 recorded no start
     back_to_normal()
     metrics["C10-10 rechazos"] = refused
+
+
+# --- C10-11: three phases, operations.lock released during repo2 (design approved by Enzo on 2026-11-30) ----------
+
+
+def lock_free() -> bool:
+    probe = OperationLock(STATE, "c10_probe")
+    try:
+        probe.acquire(timeout=0)
+    except LockBusy:
+        return False
+    probe.release()
+    return True
+
+
+def hung_repo2(monkeypatch: pytest.MonkeyPatch, folder: Path, limit: float) -> None:
+    real = ws.target_for
+
+    def hung(install_: Any, diagnostics: Path) -> ws.Target:
+        return replace(real(install_, diagnostics), remote=stand_in(folder, limit), repo2_seconds=limit)
+
+    monkeypatch.setattr(ws, "target_for", hung)
+
+
+def left_for_the_administrator(owner: str) -> None:
+    """What C10 leaves when its result may not be given back: the window and the block of ``owner``."""
+    status = write_block._window(install()).status(install().ops.maintenance_max_minutes)
+    assert status.window is not None, status
+    assert status.window.operation_id == owner, status
+    journal = write_block.read_journal(STATE)
+    assert journal.state is write_block.State.BLOCKED
+    assert journal.owner == owner
+    if database.ready(install()):
+        assert not allows_connections()
+    assert "wal_shutdown_left_blocked" in operation_steps(owner)
+    assert wal_phase.network_phase(STATE) is None
+    assert lock_free()
+    assert not tasklock.heavy_task_running(STATE)
+
+
+def recover(owner: str) -> list[str]:
+    """The administrator's path after an interrupted C10 (README): resume is refused while C10's window is open;
+    the window is closed as reverted; services start leaves the application blocked (rc 2) with PostgreSQL alone,
+    which shows autovacuum restored; resume re-enables writes; a stop and start gives the normal stack back."""
+    seen = []
+    refused = cli("resume", "--operation", owner, "--reason", "C10 interrumpido", check=False)
+    assert refused.returncode != 0, refused.stdout
+    seen.append(f"resume con la ventana de C10 abierta: rechazado (rc {refused.returncode})")
+    cli("maintenance", "close", "--operation", owner, "--reverted")
+    started = cli("services", "start", check=False)
+    assert started.returncode == 2, started.stderr
+    assert database.ready(install())
+    assert pg_maintenance.read_journal(STATE) is None, pg_maintenance.read_journal(STATE)
+    assert superuser_sql("SHOW autovacuum") == "on"
+    seen.append("services start: bloqueado (rc 2), PostgreSQL solo, autovacuum mostrado restaurado")
+    cli("resume", "--operation", owner, "--reason", "C10 interrumpido, revisado por el administrador")
+    cli("services", "stop")
+    cli("services", "start")
+    back_to_normal()
+    seen.append("resume, services stop y start: normal")
+    return seen
+
+
+@pytest.mark.criterion("C10-11")
+def test_a_services_stop_during_repo2_interrupts_c10_without_waiting_for_the_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Requirements 3, 4 and 7: services stop asks C10 to stop; C10 kills rclone's tree (Job Object), confirms it
+    ended, releases backup.lock; the stop completes long before repo2's limit; C10 fails, never restarts
+    PostgreSQL and leaves the block and the window for the administrator. Then resume is asked (situation 2)."""
+    limit = 600
+    hung_repo2(monkeypatch, tmp_path, limit)
+    stop: dict[str, Any] = {}
+
+    def stop_during_repo2() -> None:
+        wait_until(lambda: (tmp_path / "pids").exists(), 900, "repo2 never started")
+        stop["phase"] = wal_phase.network_phase(STATE)
+        stop["lock_free"] = lock_free()
+        stop["started"] = time.monotonic()
+        stop["answer"] = cli("services", "stop", check=False)
+        stop["seconds"] = time.monotonic() - stop["started"]
+
+    thread = threading.Thread(target=stop_during_repo2, daemon=True)
+    thread.start()
+    started = time.monotonic()
+    result = ws.trial(install(), "prueba C10-11 services stop en repo2", 120)
+    elapsed = time.monotonic() - started
+    after_stop = time.monotonic() - stop["started"]
+    thread.join(120)
+    assert stop["phase"] is not None, stop
+    assert stop["lock_free"], stop
+    assert stop["answer"].returncode == 0, stop["answer"].stderr
+    assert stop["seconds"] < 60, stop["seconds"]
+    assert after_stop < 120, after_stop  # C10 ended long before repo2's limit of 600 s
+    assert not any(alive(p) for p in pids(tmp_path)), "rclone or its child outlived the interruption"
+    assert result.verdict == "FAIL"
+    assert result.evidence is None
+    assert result.interrupted_by, summary(result)
+    assert not result.lock_lost
+    assert not result.may_give_back
+    for name in ("cut", "repo1", "shutdown", "wal_after_cut", "controldata", "autovacuum"):
+        assert result.checks[name]["ok"], summary(result)
+    assert any("asked C10 to stop" in p for p in result.checks["final"]["problems"]), summary(result)
+    assert any("stopped early" in p for p in result.checks["repo2"]["problems"]), summary(result)
+    assert not database.ready(install()), "C10 restarted PostgreSQL after an interruption"
+    assert (wal_phase.read(STATE) or {}).get("phase") == "interrupted"
+    left_for_the_administrator(result.operation)
+    steps = recover(result.operation)
+    metrics["C10-11 services stop durante repo2"] = {
+        **summary(result), "interrumpido por": result.interrupted_by, "services stop (s)": round(stop["seconds"], 1),
+        "C10 (s)": round(elapsed),
+        "C10 terminó después del pedido (s)": round(after_stop, 1), "recuperación": steps,
+    }  # fmt: skip
+
+
+@pytest.mark.criterion("C10-11")
+def test_an_external_start_of_postgresql_during_repo2_is_refused_by_districom_and_found_by_the_final_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Requirements 5, 6 and 8 (situation 7): services start --direct is refused and names C10; a start outside
+    DistriCom (sc start) cannot be refused, so the final phase finds PostgreSQL running: FAIL, left blocked."""
+    limit = 60
+    hung_repo2(monkeypatch, tmp_path, limit)
+    seen: dict[str, Any] = {}
+
+    def start_during_repo2() -> None:
+        wait_until(lambda: (tmp_path / "pids").exists(), 900, "repo2 never started")
+        seen["direct"] = cli("services", "start", "--direct", "--until", services.PG, check=False)
+        seen["close"] = cli("maintenance", "close", "--operation", "x", "--reverted", check=False)
+        seen["running_before"] = database.ready(install())
+        subprocess.run(["sc.exe", "start", database.PG_SERVICE], capture_output=True, check=False)  # noqa: S607
+        wait_until(lambda: database.ready(install()), 120, "PostgreSQL did not start outside DistriCom")
+
+    thread = threading.Thread(target=start_during_repo2, daemon=True)
+    thread.start()
+    result = ws.trial(install(), "prueba C10-11 arranque externo en repo2", 120)
+    thread.join(180)
+    assert seen["direct"].returncode != 0
+    assert "verifying repo2" in seen["direct"].stdout + seen["direct"].stderr
+    assert seen["close"].returncode != 0
+    assert "verifying repo2" in seen["close"].stdout + seen["close"].stderr
+    assert not seen["running_before"], "DistriCom started PostgreSQL during repo2"
+    assert result.verdict == "FAIL"
+    assert not result.may_give_back
+    assert any("PostgreSQL is running" in p for p in result.checks["final"]["problems"]), summary(result)
+    assert not result.interrupted_by
+    assert not result.lock_lost
+    left_for_the_administrator(result.operation)
+    steps = recover(result.operation)
+    metrics["C10-11 arranque externo durante repo2"] = {**summary(result), "recuperación": steps}
+
+
+@pytest.mark.criterion("C10-11")
+def test_a_c10_that_dies_during_repo2_takes_rclone_with_it_and_its_record_is_never_taken_as_live(
+    tmp_path: Path,
+) -> None:
+    """Requirement 4 and situation 1: the trial command (a process of its own, rclone a stand-in through the
+    installed tasks settings) is killed during repo2. The operating system closes its Job Object: rclone and its
+    child end; backup.lock and operations.lock are free; the phase record still says repo2 but counts as dead; the
+    window and the block stay for the administrator."""
+    tasks_json = ROOT / "config" / "tasks.json"
+    original = tasks_json.read_bytes()
+    script = tmp_path / "rclone_stand_in.py"
+    script.write_text(STAND_IN, encoding="utf-8")
+    wrapper = tmp_path / "rclone.cmd"
+    wrapper.write_text(f'@set "C10_STAND_IN={tmp_path}"\r\n@set "C10_MODE=hang"\r\n'
+                       f'@"{sys.executable}" "{script}" %*\r\n', encoding="ascii")  # fmt: skip
+    data = json.loads(original)
+    data["rclone"] = str(wrapper)
+    tasks_json.write_text(json.dumps(data), encoding="utf-8")
+    c10 = None
+    try:
+        c10 = subprocess.Popen(
+            [sys.executable, "-m", "districom_ops", "--config", str(CONFIG), "wal",
+             "verify-shutdown", "--reason", "prueba C10-11 C10 muere en repo2"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "PYTHONUTF8": "1"},
+        )  # fmt: skip
+        wait_until(lambda: (tmp_path / "pids").exists(), 900, "repo2 never started")
+        record = wal_phase.network_phase(STATE)
+        assert record is not None
+        owner = str(record["owner"])
+        assert lock_free()
+        subprocess.run(["taskkill.exe", "/F", "/PID", str(c10.pid)], capture_output=True, check=False)  # noqa: S607
+        c10.wait(60)
+        wait_until(lambda: not any(alive(p) for p in pids(tmp_path)), 30, "rclone outlived C10 (Job Object)")
+    finally:
+        tasks_json.write_bytes(original)
+        if c10 is not None and c10.poll() is None:
+            c10.kill()
+    assert not tasklock.heavy_task_running(STATE)
+    assert (wal_phase.read(STATE) or {}).get("phase") == wal_phase.NETWORK
+    assert wal_phase.network_phase(STATE) is None, "a dead C10's record was taken as live"
+    assert not database.ready(install()), "PostgreSQL was started after C10 died"
+    assert "wal_shutdown_network_phase" in operation_steps(owner)
+    status = write_block._window(install()).status(install().ops.maintenance_max_minutes)
+    assert status.window is not None
+    assert status.window.operation_id == owner
+    assert write_block.read_journal(STATE).state is write_block.State.BLOCKED
+    steps = recover(owner)
+    metrics["C10-11 C10 muere durante repo2"] = {"rclone y su hijo": "terminados por el Job Object",
+                                                 "recuperación": steps}  # fmt: skip
+
+
+# --- C10-12: the autovacuum suspension on PostgreSQL 17.6 (design approved by Enzo on 2026-11-30) ------------------
+
+
+def autovacuum_setting() -> tuple[str, str, str]:
+    value, source, sourcefile = superuser_sql(pg_maintenance.SETTING_SQL).split("|")
+    return value, source, sourcefile
+
+
+def same_file(a: str, b: Path) -> bool:
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(str(b)))
+
+
+@pytest.mark.criterion("C10-12")
+def test_the_suspension_is_effective_from_its_own_file_and_restored_without_touching_auto_conf() -> None:
+    auto_conf = install().pg_data / "postgresql.auto.conf"
+    before_auto = auto_conf.read_bytes()
+    before = autovacuum_setting()
+    assert database.has_maintenance_include(install())
+    assert not pg_maintenance.conf_file(STATE).exists()  # the include is inert: the value is the original
+    assert before[0] == "on", before
+    assert not same_file(before[2], pg_maintenance.conf_file(STATE)), before
+    with blocked("prueba C10-12 suspensión") as (inst, _, owner):
+        ws.suspend_autovacuum(inst, owner)
+        journal = pg_maintenance.read_journal(STATE) or {}
+        during = autovacuum_setting()
+        assert journal["state"] == "suspended"
+        assert journal["owner"] == owner
+        assert journal["original"] == {"value": before[0], "source": before[1], "sourcefile": before[2]}
+        assert during[0] == "off", during
+        assert during[1] == "configuration file", during
+        assert same_file(during[2], pg_maintenance.conf_file(STATE)), during
+        workers = "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'autovacuum worker'"
+        assert superuser_sql(workers) == "0"
+        reasons = safety.start_blockers(write_block._window(inst), inst.ops.maintenance_max_minutes)
+        assert any("autovacuum suspension" in r for r in reasons)
+        ws.restore_autovacuum(inst, True)
+        after = autovacuum_setting()
+        assert after == before, after
+        assert pg_maintenance.read_journal(STATE) is None
+        assert not pg_maintenance.conf_file(STATE).exists()
+    assert auto_conf.read_bytes() == before_auto, "postgresql.auto.conf changed"
+    back_to_normal()
+    metrics["C10-12 autovacuum en PostgreSQL 17.6"] = {
+        "antes": list(before), "suspendido": [during[0], during[1], r"state\pg-maintenance\districom-maintenance.conf"],
+        "después": list(after), "postgresql.auto.conf": "sin cambios",
+    }  # fmt: skip
+
+
+@pytest.mark.criterion("C10-12")
+def test_an_exception_after_the_suspension_and_before_the_cut_restores_it_and_gives_everything_back() -> None:
+    """Situation 3."""
+
+    def boom() -> None:
+        raise RuntimeError("fallo inyectado después de suspender autovacuum")
+
+    with pytest.raises(RuntimeError, match="fallo inyectado"):
+        ws.trial(install(), "prueba C10-12 excepción antes del corte", 120, ws.Hooks(after_suspend=boom))
+    assert autovacuum_setting()[0] == "on"
+    assert pg_maintenance.read_journal(STATE) is None
+    back_to_normal()
+
+
+@pytest.mark.criterion("C10-12")
+def test_an_exception_after_the_cut_with_postgresql_running_is_restored_with_a_reload_before_writes_return() -> None:
+    """Situation 4 (requirement 10): the result is already lost; the trial removes the file, reloads and shows
+    autovacuum restored before it reverts the block."""
+
+    def boom() -> None:
+        raise RuntimeError("fallo inyectado después del corte")
+
+    with pytest.raises(RuntimeError, match="fallo inyectado"):
+        ws.trial(install(), "prueba C10-12 excepción después del corte", 120, ws.Hooks(after_cut=boom))
+    assert autovacuum_setting()[0] == "on"
+    assert pg_maintenance.read_journal(STATE) is None
+    back_to_normal()
+
+
+@pytest.mark.criterion("C10-12")
+def test_a_maintenance_file_that_cannot_be_removed_keeps_the_system_blocked_until_it_can() -> None:
+    """Situation 5: an open handle without delete sharing makes the removal fail (Windows)."""
+    with blocked("prueba C10-12 archivo no borrable") as (inst, _, owner):
+        ws.suspend_autovacuum(inst, owner)
+        with pg_maintenance.conf_file(STATE).open("rb"):
+            with pytest.raises(ws.WalShutdownError, match="could not be removed"):
+                ws.restore_autovacuum(inst, True)
+            assert (pg_maintenance.read_journal(STATE) or {}).get("state") == "remove_failed"
+            assert autovacuum_setting()[0] == "off"
+            reasons = safety.start_blockers(write_block._window(inst), inst.ops.maintenance_max_minutes)
+            assert any("autovacuum suspension" in r for r in reasons)
+        ws.restore_autovacuum(inst, True)
+        assert autovacuum_setting()[0] == "on"
+        assert pg_maintenance.read_journal(STATE) is None
+    back_to_normal()
+
+
+@pytest.mark.criterion("C10-12")
+def test_a_restart_after_a_crash_with_the_file_present_starts_with_autovacuum_restored() -> None:
+    """Requirement 9, a simulated restart: C10 left the file and PostgreSQL died. The start by DistriCom removes the
+    file before PostgreSQL reads its configuration and shows the original value before the journal goes."""
+    with blocked("prueba C10-12 reinicio") as (inst, _, owner):
+        ws.suspend_autovacuum(inst, owner)
+        kill_postgresql()
+        assert pg_maintenance.conf_file(STATE).exists()
+        services.start_chain(inst, until=services.PG)
+        assert not pg_maintenance.conf_file(STATE).exists()
+        assert autovacuum_setting()[0] == "on"
+        assert pg_maintenance.read_journal(STATE) is None
+    back_to_normal()
+
+
+@pytest.mark.criterion("C10-12")
+def test_a_manual_start_outside_districom_is_detected_and_keeps_the_application_blocked() -> None:
+    """Requirement 12, the documented risk: ``sc start`` skips the removal, so PostgreSQL starts with autovacuum
+    off. DistriCom cannot prevent it; it detects it (the journal stays, the start of the application and resume
+    refuse) until an administrator restores it."""
+    with blocked("prueba C10-12 arranque manual") as (inst, _, owner):
+        ws.suspend_autovacuum(inst, owner)
+        kill_postgresql()
+        subprocess.run(["sc.exe", "start", database.PG_SERVICE], capture_output=True, check=False)  # noqa: S607
+        wait_until(lambda: database.ready(inst), 120, "PostgreSQL did not start outside DistriCom")
+        assert autovacuum_setting()[0] == "off", "the risk did not show: the file was not read"
+        reasons = safety.start_blockers(write_block._window(inst), inst.ops.maintenance_max_minutes)
+        assert any("autovacuum suspension" in r for r in reasons)
+        ws.restore_autovacuum(inst, True)  # the administrator's path (resume does the same)
+        assert autovacuum_setting()[0] == "on"
+        assert pg_maintenance.read_journal(STATE) is None
+    back_to_normal()
+    metrics["C10-12 riesgo: arranque manual fuera de DistriCom"] = (
+        "sc start con el archivo presente arranca con autovacuum off; DistriCom lo detecta (journal) y mantiene la "
+        "aplicación bloqueada hasta que un administrador lo restaura"
+    )

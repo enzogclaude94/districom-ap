@@ -52,6 +52,8 @@ CRITERIA_C10: dict[str, str] = {
     "C10-8": "La lista cerrada de registros permitidos es exactamente lo que PostgreSQL 17.6 escribe después del corte y al apagar",
     "C10-9": "Una lectura después del corte (FPI_FOR_HINT, por las sumas de control) da FAIL",
     "C10-10": "Sin el bloqueo de su operación, con un pedido de cancelación vivo o con una tarea pesada, C10 no empieza y no cambia nada",
+    "C10-11": "Durante repo2 C10 tiene solo backup.lock: services stop lo interrumpe sin esperar la red (rclone y sus hijos terminados y confirmados), lo incompatible se rechaza, y la fase final recupera operations.lock y revalida dueño, token, ventana, bloqueo C9-B y PostgreSQL; si algo cambió o C10 muere, FAIL y queda bloqueado para el administrador",
+    "C10-12": "Autovacuum suspendido solo durante C10 con el include inerte: journal antes del cambio, valor y origen verificados en PostgreSQL 17.6, workers nunca terminados, sin SQL después del corte, restaurado y verificado por todo arranque de DistriCom; si no se puede mostrar restaurado, queda bloqueado",
 }
 PENDING_C10 = {
     "WIN11": "Windows 11 Pro y PostgreSQL como servicio en el equipo real: los runners de GitHub Actions son Windows Server 2025",
