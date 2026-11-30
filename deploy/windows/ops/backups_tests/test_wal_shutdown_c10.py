@@ -13,9 +13,11 @@ import os
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +36,7 @@ from districom_ops.maintenance import open_stopping_tasks
 from districom_ops.oplock import OperationLock
 from districom_ops.oplog import Event, Kind, OperationsLog
 from services_tests.test_c2_services import CTX, ROOT, cli, superuser_sql, wait_until
+from tests.test_c10_repo2_limits import alive, pids, stand_in
 
 STATE = ROOT / "state"
 LAB = Path(os.environ.get("DISTRICOM_C10_LAB", r"C:\c10-lab"))
@@ -100,7 +103,7 @@ def blocked(reason: str, *, block: bool = True) -> Iterator[tuple[Any, Operation
     inst = install()
     window = write_block._window(inst)
     owner = open_stopping_tasks(window, Kind.MANUAL, reason, 120)
-    lock = OperationLock(STATE, "c10_test").acquire(timeout=30)
+    lock = OperationLock(STATE, ws.TASK).acquire(timeout=30)  # the name the trial command records
     try:
         if block:
             write_block.block(inst, lock, owner, wait_seconds=30)
@@ -436,6 +439,51 @@ def test_an_unreachable_repo2_fails_with_its_reason_and_c10_decides_nothing_more
     assert result.evidence is None  # D2: incomplete evidence, no degraded mode
     back_to_normal()
     metrics["C10-5 repo2 inalcanzable (D2)"] = summary(result)
+
+
+@pytest.mark.criterion("C10-5")
+def test_a_hung_repo2_ends_at_its_time_limit_and_a_stop_meanwhile_is_refused_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review of PR #98 (Enzo, 2026-11-30): repo2 hangs (a stand-in for rclone that never answers). C10 holds the
+    operations lock (the contract of C9-A, unchanged): a ``services stop`` meanwhile is refused within its lock
+    wait and names C10, never waits on the network; C10 kills the transfer at its time limit, fails with that
+    reason (D2) and gives everything back."""
+    real = ws.target_for
+    limit = 25
+
+    def hung(install_: Any, diagnostics: Path) -> ws.Target:
+        return replace(real(install_, diagnostics), remote=stand_in(tmp_path, limit), repo2_seconds=limit)
+
+    monkeypatch.setattr(ws, "target_for", hung)
+    stop: dict[str, Any] = {}
+
+    def stop_while_hung() -> None:
+        wait_until(lambda: (tmp_path / "pids").exists(), 900, "repo2 never started")
+        started = time.monotonic()
+        stop["answer"] = cli("services", "stop", check=False)
+        stop["seconds"] = time.monotonic() - started
+
+    thread = threading.Thread(target=stop_while_hung, daemon=True)
+    thread.start()
+    started = time.monotonic()
+    result = run("prueba C10-5 repo2 colgado")
+    elapsed = time.monotonic() - started
+    thread.join(60)
+    assert stop["answer"].returncode != 0, stop["answer"].stdout
+    assert ws.TASK in stop["answer"].stdout + stop["answer"].stderr
+    assert stop["seconds"] < 60, stop["seconds"]
+    for name in ("cut", "repo1", "shutdown", "wal_after_cut", "controldata"):
+        assert result.checks[name]["ok"], summary(result)
+    problems = result.checks["repo2"]["problems"]
+    assert any(f"repo2's time limit of {limit} s was reached" in p for p in problems), problems
+    assert not any("missing from repo2" in p for p in problems), problems
+    assert result.verdict == "FAIL"
+    assert result.evidence is None
+    assert not any(alive(p) for p in pids(tmp_path)), "the hung transfer outlived C10"
+    back_to_normal()
+    metrics["C10-5 repo2 colgado"] = {**summary(result), "C10 (s)": round(elapsed),
+                                      "services stop rechazado en (s)": round(stop["seconds"], 1)}  # fmt: skip
 
 
 @pytest.mark.criterion("C10-6")
