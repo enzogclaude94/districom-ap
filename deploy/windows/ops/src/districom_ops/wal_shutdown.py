@@ -50,11 +50,13 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -103,6 +105,11 @@ _END = re.compile(r"error in WAL record at [0-9A-F]+/[0-9A-F]+|could not find a 
 _MISSING = re.compile(r'could not find file "([0-9A-F]{24})"')
 _CHECKPOINT = re.compile(r"redo ([0-9A-F]+/[0-9A-F]+); tli (\d+);")
 _TOOL_TIMEOUT = 600
+# repo2 (D1) has one time limit for the whole step: the push, every download and the listing. A hung link never
+# keeps C10, and the operations lock it holds, past it; rclone also gives up a dead connection by itself.
+REPO2_SECONDS = 1800
+RCLONE_NETWORK = ("--contimeout", "30s", "--timeout", "120s", "--retries", "2", "--low-level-retries", "5")
+TIME_LIMIT_EXIT = 124
 
 
 class WalShutdownError(Exception):
@@ -335,9 +342,101 @@ class Target:
     remote_problem: str | None = None
     password: str | None = None
     superuser: str = "postgres"
+    repo2_seconds: float = REPO2_SECONDS
 
     def tool(self, name: str) -> str:
         return str(self.pg_bin / (name + (".exe" if sys.platform == "win32" else "")))
+
+
+@dataclass
+class Repo2Budget:
+    """The time left to the repo2 step, shared by every rclone call of one run; it counts from the first call."""
+
+    seconds: float
+    started: float | None = None
+    expired: bool = False
+
+    def left(self) -> float:
+        if self.started is None:
+            self.started = time.monotonic()
+        return self.seconds - (time.monotonic() - self.started)
+
+    def message(self) -> str:
+        return f"repo2's time limit of {self.seconds:.0f} s was reached: rclone was stopped"
+
+
+@dataclass(frozen=True)
+class BoundedRemote(CryptRemote):
+    """The encrypted remote with the time limit of the step: each rclone call gets what is left, with its own
+    network timeouts; at the limit (or on any interruption of C10) rclone and every process it started are killed,
+    and every later call fails at once. Output goes to files, never to pipes a stray child could hold open.
+    ``command`` is how rclone is started (empty: ``rclone``; the tests start a stand-in)."""
+
+    budget: Repo2Budget = field(default_factory=lambda: Repo2Budget(REPO2_SECONDS))
+    command: tuple[str, ...] = ()
+
+    @classmethod
+    def of(cls, remote: CryptRemote, seconds: float) -> "BoundedRemote":
+        return cls(remote.base, remote.password, remote.rclone, Repo2Budget(seconds))
+
+    def run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        left = self.budget.left()
+        if left <= 0:
+            self.budget.expired = True
+            return subprocess.CompletedProcess(list(args), TIME_LIMIT_EXIT, "", self.budget.message())
+        argv = [*(self.command or (self.rclone,)), *RCLONE_NETWORK, *args]
+        return _bounded(argv, self._env(), left, self.budget)
+
+
+def _own_group() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _kill_tree(process: "subprocess.Popen[bytes]") -> None:
+    if sys.platform == "win32":
+        subprocess.run(["taskkill.exe", "/T", "/F", "/PID", str(process.pid)],  # noqa: S603, S607 - System32
+                       capture_output=True, check=False, timeout=60)  # fmt: skip
+    else:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=60)
+
+
+def _wait(process: "subprocess.Popen[bytes]", seconds: float) -> int:
+    return process.wait(timeout=seconds)
+
+
+def _bounded(
+    argv: list[str], env: dict[str, str], seconds: float, budget: Repo2Budget
+) -> subprocess.CompletedProcess[str]:
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        process = subprocess.Popen(  # noqa: S603 - rclone, with fixed arguments
+            argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, **_own_group()
+        )
+        try:
+            code = _wait(process, seconds)
+        except subprocess.TimeoutExpired:
+            budget.expired = True
+            _kill_tree(process)
+            code = TIME_LIMIT_EXIT
+            log.error("wal_shutdown_repo2_time_limit", extra={"seconds": budget.seconds})
+        except BaseException:  # C10 interrupted (Ctrl+C, an error): rclone never outlives it
+            _kill_tree(process)
+            raise
+        out.seek(0)
+        err.seek(0)
+        stdout = out.read().decode("utf-8", "replace")
+        stderr = err.read().decode("utf-8", "replace")
+    if budget.expired:
+        stderr = (stderr.rstrip() + "\n" + budget.message()).lstrip()
+    return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+
+def _expired(remote: CryptRemote) -> Repo2Budget | None:
+    return remote.budget if isinstance(remote, BoundedRemote) and remote.budget.expired else None
 
 
 @dataclass
@@ -637,7 +736,11 @@ def check_repo2(
     # In batches, each one compared and removed before the next: the day's WAL never sits whole on the disk twice.
     for index in range(0, len(walset.content), DOWNLOAD_BATCH):
         batch = walset.content[index : index + DOWNLOAD_BATCH]
-        error = _download(remote, batch, folder)
+        error = _download(remote, batch, folder) if not _expired(remote) else None
+        budget = _expired(remote)
+        if budget is not None:  # the files not downloaded are not checked, not "missing"
+            problems.append(f"{budget.message()}; {len(walset.content) - index} files of the fixed set not checked")
+            break
         if error and error not in errors:
             errors.append(error)
         for name in batch:
@@ -655,8 +758,10 @@ def check_repo2(
             else:
                 path.unlink(missing_ok=True)
     problems[:0] = [f"the download from repo2 failed: {e}" for e in errors]
-    sizes = _remote_sizes(remote) if walset.older else {}
-    if sizes is None:
+    sizes = _remote_sizes(remote) if walset.older and not _expired(remote) else {}
+    if walset.older and _expired(remote):
+        problems.append(f"{len(walset.older)} older segments not checked in repo2 (time limit)")
+    elif sizes is None:
         problems.append("repo2's WAL listing could not be read (continuity)")
     else:
         for name in walset.older:
@@ -780,6 +885,9 @@ def _verify(target: Target, owner: str, hooks: Hooks, result: Result) -> None:
     elif walset is None:
         _ok(result, "repo2", ["not checked: the fixed set could not be computed"])
     else:
+        if type(target.remote) is CryptRemote:  # the real remote: bounded (the tests may pass their own)
+            target = replace(target, remote=BoundedRemote.of(target.remote, target.repo2_seconds))
+        assert target.remote is not None
         pushed, push_problems = False, []
         if result.checks["repo1"]["ok"]:
             try:
@@ -792,7 +900,8 @@ def _verify(target: Target, owner: str, hooks: Hooks, result: Result) -> None:
         if hooks.after_push:
             hooks.after_push()
         problems, summary, copies2 = check_repo2(target, cut, walset, reference, keep)
-        _ok(result, "repo2", [*push_problems, *problems], pushed=pushed, **summary)
+        _ok(result, "repo2", [*push_problems, *problems], pushed=pushed, time_limit_seconds=target.repo2_seconds,
+            **summary)  # fmt: skip
         if result.passed:
             copies1 = [{"repo": "repo1", "path": str(target.repo1 / "wal" / n), "sha256": repo1_hashes[n]}
                        for n in sorted(keep)]  # fmt: skip
