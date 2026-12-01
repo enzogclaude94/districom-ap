@@ -26,6 +26,7 @@ class FakePostgres:
         self.statements: list[str] = []
         self.reload_works = True
         self.journal_at_first_change: dict[str, Any] | None = None
+        self.reloaded = False
 
     def reload(self) -> None:
         if self.reload_works:
@@ -41,7 +42,8 @@ class FakePostgres:
                 return [f"off|configuration file|{pm.conf_file(self.state).as_posix()}"]
             return [f"{self.original}|{self.source}|{self.sourcefile}"]
         if text == "SELECT pg_reload_conf();":
-            if self.journal_at_first_change is None:
+            if not self.reloaded:  # what the journal said when the first change reached PostgreSQL
+                self.reloaded = True
                 self.journal_at_first_change = pm.read_journal(self.state)
             self.reload()
             return ["t"]
@@ -124,6 +126,16 @@ def test_a_value_that_does_not_come_from_the_file_after_the_reload_is_refused_an
         pm.suspend(tmp_path, "manual-1", pg.sql, include_present=True)
     assert not pm.conf_file(tmp_path).exists()
     assert pm.read_journal(tmp_path) is None  # restored: it was never off
+
+
+def test_off_set_elsewhere_is_not_taken_for_the_suspension(tmp_path: Path) -> None:
+    """The origin counts, not only the value: ``off`` from districom.conf (or anywhere but the maintenance file)
+    after a reload that did not apply the file is refused, and the original is shown back."""
+    pg = FakePostgres(tmp_path, "off", "configuration file", "C:/DistriCom/pgdata/districom.conf")
+    pg.reload_works = False
+    with pytest.raises(pm.SuspensionError, match=r"autovacuum is off, set elsewhere, after the reload"):
+        pm.suspend(tmp_path, "manual-1", pg.sql, include_present=True)
+    assert pm.read_journal(tmp_path) is None
 
 
 def test_an_original_value_that_cannot_be_shown_restored_keeps_the_journal_and_blocks(

@@ -165,6 +165,59 @@ def test_a_dead_c10_leaves_a_record_that_never_counts_as_live(blocked: Any) -> N
     assert lock.token not in json.dumps(record)  # never the token itself
 
 
+def test_the_record_counts_only_while_the_operating_system_says_backup_lock_is_held(blocked: Any) -> None:  # noqa: F811
+    """The record and running.json say C10 is in repo2; without backup.lock held (C10 died) it is not live."""
+    install, lock, owner, _ = blocked
+    state = install.layout.state
+    heavy = start_c10(install, lock, owner)
+    wal_phase.write(state, owner, wal_phase.NETWORK, lock.token)
+    assert wal_phase.network_phase(state) is not None
+    heavy.release()
+    assert tasklock.running_task(state)["run_id"] == owner  # type: ignore[index]
+    assert wal_phase.network_phase(state) is None
+
+
+class StuckTree:
+    pid = 1
+
+    def kill(self) -> None:
+        pass
+
+    def ended(self, timeout: float = 30) -> bool:
+        return False
+
+
+def test_a_tree_whose_end_is_not_confirmed_keeps_backup_lock(blocked: Any) -> None:  # noqa: F811
+    """Requirement 4: backup.lock is released early (the stop goes on) only once the operating system confirmed
+    that rclone and its children ended; otherwise C10 keeps it and running.json until it exits."""
+    budget = ws.Repo2Budget(10, cancelled="services_stop")
+    ws._end(StuckTree(), budget)  # type: ignore[arg-type]
+    assert budget.unconfirmed
+    install, lock, owner, _ = blocked
+    state = install.layout.state
+    for unconfirmed, released in ((True, False), (False, True)):
+        heavy = start_c10(install, lock, owner)
+        result = result_for(owner)
+        stopped = ws.Repo2Budget(10, cancelled="services_stop", unconfirmed=unconfirmed)
+
+        def work(cancel: Any, budget: ws.Repo2Budget = stopped) -> ws.Repo2Budget:
+            return budget
+
+        ws.network_phase(state, lock, heavy, owner, result, work, list, ws.Hooks())
+        assert result.interrupted_by == "services_stop"
+        assert (not heavy.held) is released
+        assert (tasklock.running_task(state) is None) is released
+        heavy.release()
+
+
+def test_an_interrupted_result_is_never_given_back_even_with_every_check_ok() -> None:
+    result = result_for("manual-1")
+    result.checks["final"] = {"ok": True, "problems": []}
+    assert result.may_give_back
+    result.interrupted_by = "services_stop"
+    assert not result.may_give_back
+
+
 def test_a_state_changed_while_the_lock_was_free_fails_and_leaves_everything(blocked: Any) -> None:  # noqa: F811
     install, lock, owner, _ = blocked
     state = install.layout.state
@@ -256,6 +309,11 @@ def test_the_final_phase_checks_the_same_token_and_everything_else_again(
         lock.acquire(timeout=5)
     assert "the C9-B block is no longer" in " ".join(problems)
     assert "the phase record is not this C10's" in problems
+    # The lock held by this object but its holder record says another token: not exclusive, not accepted.
+    holder = json.loads(lock.holder_path.read_text("utf-8"))
+    lock.holder_path.write_text(json.dumps({**holder, "token": "0" * 16}), "utf-8")
+    assert "the operations lock is not held by this C10" in ws.revalidation(install, lock, owner, target, snapshot)
+    lock.holder_path.write_text(json.dumps(holder), "utf-8")
     # PostgreSQL started meanwhile, by anybody: the service, its pid file or its control file says so.
     (tmp_path / "data" / "postmaster.pid").write_text("1", "utf-8")
     running = ws.Target(**{**target.__dict__, "running": lambda: True})

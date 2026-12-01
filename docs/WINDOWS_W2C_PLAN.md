@@ -847,7 +847,7 @@ Lo que estaba en `main` (`274ad4d`) antes de la revisión:
    - **Unitarias:**
      - `tests/test_c10_phases.py`: las 9 pruebas deterministas de las fases, incluida la del Job Object, que solo corre en Windows;
      - `tests/test_c10_autovacuum.py`: las del protocolo, con un sustituto de PostgreSQL que aplica el include solo al recargar;
-     - se mantienen C10‑U y las 18 mutaciones, y se agregan 25 mutaciones nuevas, todas detectadas.
+     - se mantienen C10‑U y las 18 mutaciones, y se agregan 24 mutaciones nuevas (42 en total), todas detectadas.
    - **Windows real, PostgreSQL 17.6:**
      - **C10‑11:** `services stop` durante `repo2` (seguido de `resume`), un arranque externo durante `repo2` y C10 muerto durante `repo2`, cada uno con la recuperación administrativa completa;
      - **C10‑12:** la suspensión con su valor y su origen, las excepciones antes y después del corte, un archivo que no se puede borrar, el arranque después de una caída y el arranque manual fuera de DistriCom;

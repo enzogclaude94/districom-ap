@@ -36,7 +36,7 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). C
     - `postgresql.auto.conf` nunca se toca y la lista cerrada no se amplía. C10‑8 ya no usa `ALTER SYSTEM`.
   - **Riesgo documentado:** un arranque fuera de DistriCom con el archivo presente deja autovacuum apagado. Se detecta y la aplicación queda bloqueada hasta que un administrador lo restaura.
 - **Pruebas:**
-  - C10‑U (unitarias: tope de `repo2`, fases y autovacuum, con sustitutos de rclone y de PostgreSQL) y 43 mutaciones detectadas (las 18 anteriores y 25 nuevas);
+  - C10‑U (unitarias: tope de `repo2`, fases y autovacuum, con sustitutos de rclone y de PostgreSQL) y 42 mutaciones detectadas (las 18 anteriores y 24 nuevas);
   - C10‑5 en Windows real con `repo2` colgado sin `operations.lock`;
   - C10‑11 en Windows real: `services stop` durante `repo2`, arranque externo y C10 muerto, con la recuperación administrativa;
   - C10‑12 en Windows real: la suspensión sobre PostgreSQL 17.6, excepciones antes y después del corte, archivo no borrable, arranque tras una caída y arranque manual;
