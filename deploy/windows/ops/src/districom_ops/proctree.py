@@ -189,6 +189,8 @@ class Tree:
 
 def _group_members(group: int) -> int:
     """Processes of a process group that are not zombies (Linux ``/proc``; elsewhere a signal probe)."""
+    if sys.platform == "win32":  # Windows asks its Job Object instead
+        return -1
     proc = Path("/proc")
     if not proc.is_dir():
         try:
