@@ -685,19 +685,24 @@ def left_for_the_administrator(owner: str) -> None:
 
 def recover(owner: str) -> list[str]:
     """The administrator's path after an interrupted C10 (README): resume is refused while C10's window is open;
-    the window is closed as reverted; services start leaves the application blocked (rc 2) with PostgreSQL alone,
-    which shows autovacuum restored; resume re-enables writes; a stop and start gives the normal stack back."""
+    services stop (always allowed); the window is closed as reverted; ``services start`` still refuses (the block
+    stands), so the stack service is started as at boot: its supervisor starts PostgreSQL alone, records
+    ``blocked`` and shows autovacuum restored; resume re-enables writes; a stop and start gives the stack back."""
     seen = []
     refused = cli("resume", "--operation", owner, "--reason", "C10 interrumpido", check=False)
     assert refused.returncode != 0, refused.stdout
     seen.append(f"resume con la ventana de C10 abierta: rechazado (rc {refused.returncode})")
+    cli("services", "stop")
     cli("maintenance", "close", "--operation", owner, "--reverted")
-    started = cli("services", "start", check=False)
-    assert started.returncode == 2, started.stderr
+    assert cli("services", "start", check=False).returncode == 2  # the block of the interrupted C10 stands
+    winservice.start(services.STACK)
+    wait_until(lambda: (services.supervisor_state(install()) or {}).get("phase") == "blocked", 300,
+               "the supervisor did not record blocked")  # fmt: skip
     assert database.ready(install())
+    assert not allows_connections()
     assert pg_maintenance.read_journal(STATE) is None, pg_maintenance.read_journal(STATE)
     assert superuser_sql("SHOW autovacuum") == "on"
-    seen.append("services start: bloqueado (rc 2), PostgreSQL solo, autovacuum mostrado restaurado")
+    seen.append("Start-Service DistriComStack: bloqueado, PostgreSQL solo, autovacuum mostrado restaurado")
     cli("resume", "--operation", owner, "--reason", "C10 interrumpido, revisado por el administrador")
     cli("services", "stop")
     cli("services", "start")
@@ -815,12 +820,14 @@ def test_a_c10_that_dies_during_repo2_takes_rclone_with_it_and_its_record_is_nev
     tasks_json.write_text(json.dumps(data), encoding="utf-8")
     c10 = None
     try:
+        output = (tmp_path / "c10.out").open("wb")
         c10 = subprocess.Popen(
             [sys.executable, "-m", "districom_ops", "--config", str(CONFIG), "wal",
              "verify-shutdown", "--reason", "prueba C10-11 C10 muere en repo2"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "PYTHONUTF8": "1"},
+            stdout=output, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUTF8": "1"},
         )  # fmt: skip
-        wait_until(lambda: (tmp_path / "pids").exists(), 900, "repo2 never started")
+        wait_until(lambda: (tmp_path / "pids").exists() or c10.poll() is not None, 900, "repo2 never started")
+        assert c10.poll() is None, (tmp_path / "c10.out").read_text("utf-8", "replace")[-2000:]
         record = wal_phase.network_phase(STATE)
         assert record is not None
         owner = str(record["owner"])

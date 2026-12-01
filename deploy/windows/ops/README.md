@@ -247,8 +247,10 @@ Pruebas:
 Si otra operación pidió parar, si no recuperó el lock o si algo cambió, el resultado es FAIL y **el comando de prueba deja la ventana, el bloqueo y PostgreSQL detenido** (paso `wal_shutdown_left_blocked`). Lo mismo si C10 muere durante `repo2`. Recuperación de administrador:
 
 ```powershell
+districom-ops services stop           # siempre permitido
 districom-ops maintenance close --operation <op> --reverted
-districom-ops services start          # queda bloqueado (rc 2) con PostgreSQL solo; restaura y verifica autovacuum
+Start-Service DistriComStack          # como al arrancar Windows: el supervisor arranca PostgreSQL solo, queda
+                                      # "blocked" y muestra autovacuum restaurado (services start se niega: el bloqueo sigue)
 districom-ops resume --operation <op> --reason "C10 interrumpido, revisado"
 districom-ops services stop
 districom-ops services start
