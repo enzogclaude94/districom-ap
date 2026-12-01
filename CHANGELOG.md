@@ -19,17 +19,33 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). C
   - se aprueba el orden con `repo2` después del apagado;
   - se documentan las garantías exactas: `repo2` certifica el WAL hasta el LSN de corte, y el WAL del apagado se verifica por separado, sin que sean garantías equivalentes. También se documenta lo que exigirán C7 y C11;
   - **`repo2` tiene un tope único** (`REPO2_SECONDS` = 1800 s) para el push, las descargas y el listado, y rclone tiene sus propios tiempos de red. Al llegar al tope, o si C10 se interrumpe, rclone se mata con todos sus hijos y el resultado es FAIL con ese motivo. Antes, con la red colgada, `operations.lock` podía quedar tomado más de 18 h;
-  - el contrato de C9‑A no cambia: un `services stop` durante C10 se rechaza en 10 s nombrando a C10 y nunca espera a la red;
-  - la liberación de `operations.lock` durante `repo2` y el protocolo de autovacuum quedan propuestos, sin implementar.
+  - la liberación de `operations.lock` durante `repo2` y el protocolo de autovacuum quedaron propuestos.
+- **Aprobación de diseño de Enzo del 2026-11-30 (implementada):**
+  - **Tres fases.** La local retiene `operations.lock` y `backup.lock`; un `services stop` ahí se rechaza en 10 s, como antes. La de red (`repo2`) retiene **solo `backup.lock`** y queda registrada en `state\wal-shutdown-phase.json`, que nunca decide solo: lo confirma el sistema operativo. En la final, C10 vuelve a tomar `operations.lock` y revalida el dueño, el token, la ventana, el bloqueo C9‑B, el registro y PostgreSQL (detenido y con el mismo `pg_controldata`).
+  - **`services stop` interrumpe `repo2` sin esperar a la red.** rclone corre en un Job Object: se mata el árbol, se confirma que terminó y recién entonces se suelta `backup.lock`. Si C10 muere, Windows mata el árbol.
+  - **Durante `repo2` se rechazan** el arranque de PostgreSQL por DistriCom, `services start`, `maintenance close`, `resume` y `revert`.
+  - **Interrupción, lock perdido o estado cambiado:** FAIL, y el comando de prueba deja la ventana, el bloqueo y PostgreSQL detenido para la recuperación administrativa, documentada en el README de ops.
+  - **Autovacuum suspendido solo durante C10** con un `include_if_exists` inerte en `districom.conf`, apuntando a `state\pg-maintenance\` (ruta absoluta: el supervisor debe poder borrar el archivo; regla nueva de C3). El protocolo:
+    - el journal se escribe primero;
+    - el valor y su origen se verifican en `pg_settings`;
+    - se espera a lo sumo 120 s a los workers, sin terminarlos nunca;
+    - no corre SQL después del corte;
+    - el archivo se borra con PostgreSQL detenido;
+    - todo arranque por DistriCom lo restaura y lo verifica antes de borrar el journal;
+    - si no se puede mostrar restaurado, queda bloqueado;
+    - `postgresql.auto.conf` nunca se toca y la lista cerrada no se amplía. C10‑8 ya no usa `ALTER SYSTEM`.
+  - **Riesgo documentado:** un arranque fuera de DistriCom con el archivo presente deja autovacuum apagado. Se detecta y la aplicación queda bloqueada hasta que un administrador lo restaura.
 - **Pruebas:**
-  - C10‑U (unitarias, incluidas las del tope de `repo2` con un sustituto de rclone) y 18 mutaciones detectadas;
-  - C10‑5 en Windows real con `repo2` colgado y un `services stop` en paralelo;
-  - C10‑1 a C10‑10 con el servicio real de PostgreSQL 17.6 en el job «Windows backups (W2-C6)», con un informe propio (`w2c10-results`).
+  - C10‑U (unitarias: tope de `repo2`, fases y autovacuum, con sustitutos de rclone y de PostgreSQL) y 43 mutaciones detectadas (las 18 anteriores y 25 nuevas);
+  - C10‑5 en Windows real con `repo2` colgado sin `operations.lock`;
+  - C10‑11 en Windows real: `services stop` durante `repo2`, arranque externo y C10 muerto, con la recuperación administrativa;
+  - C10‑12 en Windows real: la suspensión sobre PostgreSQL 17.6, excepciones antes y después del corte, archivo no borrable, arranque tras una caída y arranque manual;
+  - C10‑1 a C10‑12 con el servicio real de PostgreSQL 17.6 en el job «Windows backups (W2-C6)», con un informe propio (`w2c10-results`).
 - **PENDIENTE:**
   - Windows 11 Pro y discos reales;
   - el bucket real;
   - los tiempos reales;
-  - autovacuum real entre el corte y el apagado;
+  - la espera de los workers de autovacuum con carga real;
   - la recuperabilidad (C7);
   - el cierre de jornada (C11).
 

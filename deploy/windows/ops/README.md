@@ -237,27 +237,49 @@ Pruebas:
 
 **Garantías por repositorio** (Enzo, 2026-11-30): `repo2` certifica por contenido el conjunto fijo, es decir, **el WAL hasta el LSN de corte**. El WAL del apagado se verifica **por separado**, con `pg_waldump` y `pg_controldata` sobre el servidor o `repo1`. Esa verificación prueba que después del corte no hubo más que el apagado, no que ese WAL esté fuera del equipo. No son garantías equivalentes. El detalle, con lo que exigirán C7 y C11, está en `docs/WINDOWS_W2C_PLAN.md` §C10.
 
-**Tope de `repo2`:** todo el paso (el push, las descargas y el listado) tiene un tope de `REPO2_SECONDS` (1800 s), y rclone tiene además sus propios tiempos de red. Al llegar al tope, o si C10 se interrumpe, rclone se mata con todos sus procesos hijos y el resultado es FAIL con ese motivo. C10 retiene `operations.lock` todo el tiempo (contrato de C9‑A): un `services stop` durante C10 no espera a la red, sino que se rechaza en 10 s y nombra a `wal_verify_shutdown`.
+**Tope de `repo2`:** todo el paso (el push, las descargas y el listado) tiene un tope de `REPO2_SECONDS` (1800 s), y rclone tiene además sus propios tiempos de red. Al llegar al tope, ante un pedido de cancelación o si C10 se interrumpe, rclone se mata con todos sus procesos (un Job Object de Windows, `proctree`) y el sistema operativo confirma que terminaron. El resultado es FAIL con ese motivo.
 
-Resultados **separados** por chequeo (`cut`, `repo1`, `shutdown`, `wal_after_cut`, `controldata` y `repo2`). Quedan en `state\wal-shutdown\<operación>-<hora>\`, que solo leen los administradores (regla de C3), con este contenido:
+**Tres fases y `operations.lock`** (diseño aprobado por Enzo el 2026-11-30):
+1. **Local** (pasos 1 a 6 y la suspensión de autovacuum), con `operations.lock` y `backup.lock`. Un `services stop` se rechaza en 10 s y nombra a `wal_verify_shutdown` (C9‑A).
+2. **Red** (`repo2`), **solo con `backup.lock`**. `state\wal-shutdown-phase.json` lo registra, pero cuenta como vivo solo si el sistema operativo dice que `backup.lock` está tomado y `running.json` es de ese C10. Mientras tanto la ventana y el bloqueo siguen, y se rechazan el arranque de PostgreSQL por DistriCom, `services start`, `maintenance close`, `resume` y `revert`. **Un `services stop` interrumpe C10**: rclone muere, se confirma que terminó, se suelta `backup.lock` y el stop sigue sin esperar a la red.
+3. **Final:** C10 vuelve a tomar `operations.lock` (300 s como máximo) y revalida el lock y su token, la ventana, el bloqueo C9‑B, el registro de fase y que PostgreSQL siga detenido con el mismo `pg_controldata`. Conservar el token no prueba que nadie actuó mientras el lock estuvo libre.
+
+Si otra operación pidió parar, si no recuperó el lock o si algo cambió, el resultado es FAIL y **el comando de prueba deja la ventana, el bloqueo y PostgreSQL detenido** (paso `wal_shutdown_left_blocked`). Lo mismo si C10 muere durante `repo2`. Recuperación de administrador:
+
+```powershell
+districom-ops maintenance close --operation <op> --reverted
+districom-ops services start          # queda bloqueado (rc 2) con PostgreSQL solo; restaura y verifica autovacuum
+districom-ops resume --operation <op> --reason "C10 interrumpido, revisado"
+districom-ops services stop
+districom-ops services start
+```
+
+**Autovacuum** (protocolo aprobado por Enzo el 2026-11-30, `pg_maintenance`):
+- `districom.conf` incluye `<raíz>/state/pg-maintenance/districom-maintenance.conf` con `include_if_exists`, que no cambia nada mientras el archivo no existe. `tasks install` agrega la línea a un clúster existente.
+- Antes del corte, C10 escribe primero el journal (dueño, valor original y su origen) y después el archivo con `autovacuum = off`. Recarga la configuración y verifica en `pg_settings` el valor **y que viene de ese archivo**. Espera a lo sumo 120 s a los workers y **nunca los termina**: si queda alguno, no hay corte.
+- Después del apagado, con PostgreSQL detenido, borra el archivo. **`postgresql.auto.conf` nunca se toca.**
+- Todo arranque de PostgreSQL por DistriCom borra un archivo que haya quedado y verifica el valor original antes de borrar el journal. Mientras el journal exista, la aplicación no arranca.
+- **Riesgo:** un arranque fuera de DistriCom (`sc start`, `pg_ctl`) con el archivo presente deja autovacuum apagado. Se detecta (el journal sigue y la aplicación queda bloqueada) y lo restaura `resume` o el comando de prueba.
+
+Resultados **separados** por chequeo (`cut`, `repo1`, `shutdown`, `wal_after_cut`, `controldata`, `repo2`, y además `autovacuum` y `final`). Quedan en `state\wal-shutdown\<operación>-<hora>\`, que solo leen los administradores (regla de C3), con este contenido:
 - `result.json`;
 - el conjunto fijo;
 - las salidas de `pg_waldump` y `pg_controldata`;
 - ante un FAIL, el WAL posterior al corte;
 - las copias bajadas de `repo2` que lista la evidencia (el segmento del corte y los `.history`) o que no coincidieron.
 
-**PASS** solo si pasan los seis chequeos. Entonces `evidence` es la evidencia del cierre que verifica C9‑B. PostgreSQL queda **detenido**.
+**PASS** solo si pasan todos los chequeos. Entonces `evidence` es la evidencia del cierre que verifica C9‑B. PostgreSQL queda **detenido**.
 
 `districom-ops wal verify-shutdown --reason …` es el comando de prueba y lo corre solo un administrador:
 - abre su ventana y su bloqueo;
 - corre C10;
-- vuelve a arrancar PostgreSQL, revierte el bloqueo y cierra la ventana como revertida.
+- si el resultado se puede devolver, muestra autovacuum restaurado, vuelve a arrancar PostgreSQL, revierte el bloqueo y cierra la ventana como revertida; si no, deja todo para el administrador (arriba).
 
 Devuelve 0 con PASS, 1 con FAIL y 2 si no empezó. **Nunca apaga Windows** y no repara un FAIL: el diagnóstico queda.
 
 Pruebas:
-- `tests/test_c10_units.py` y `tests/test_c10_repo2_limits.py` (C10‑U), sin PostgreSQL. El segundo usa un sustituto de rclone que se cuelga o responde;
-- `backups_tests/test_wal_shutdown_c10.py` (C10‑1 a C10‑10), con el servicio real de PostgreSQL 17.6, `repo1` y un `repo2` cifrado, en el job «Windows backups (W2-C6)». Tiene su propio informe, `w2c10-results`.
+- `tests/test_c10_units.py`, `tests/test_c10_repo2_limits.py`, `tests/test_c10_phases.py` y `tests/test_c10_autovacuum.py` (C10‑U), sin PostgreSQL. Usan un sustituto de rclone que se cuelga o responde y un sustituto de PostgreSQL que aplica el include al recargar;
+- `backups_tests/test_wal_shutdown_c10.py` (C10‑1 a C10‑12), con el servicio real de PostgreSQL 17.6, `repo1` y un `repo2` cifrado, en el job «Windows backups (W2-C6)». Tiene su propio informe, `w2c10-results`.
 
 **PENDIENTE, nunca PASS:**
 - Windows 11 Pro;
