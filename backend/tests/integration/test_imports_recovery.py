@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 import app.api.v1.router  # noqa: F401  (composition root: installs the modules)
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError
+from app.core.logging import JsonFormatter
 from app.db.session import get_db
 from app.platform.audit.models import AuditEvent
 from app.platform.auth.models import User
@@ -153,6 +154,31 @@ def test_a_staging_that_fails_half_way_leaves_no_row_behind(  # type: ignore[no-
     assert events(db, job.id)[-1] == "platform.import.failed"
     monkeypatch.undo()
     imports_again(db, operator, settings)
+
+
+SECRET = "20-12345678-9 ALMACEN PRIVADO"  # what a row value looks like inside an exception message
+
+
+@pytest.mark.parametrize("where", ["reader", "adapter"])
+def test_a_failure_never_carries_the_rows_content_to_the_job_the_audit_or_the_logs(  # type: ignore[no-untyped-def]
+    db: Session, operator: User, settings: Settings, synthetic_types: SyntheticTypes, monkeypatch, caplog, where: str
+) -> None:
+    def broken(*_: Any) -> None:
+        raise ValueError(f"cannot parse {SECRET}")
+
+    if where == "reader":
+        monkeypatch.setattr(service, "read_workbook", broken)
+    else:
+        monkeypatch.setattr(synthetic_types.items, "analyze", broken)
+    job = upload(db, operator, settings)
+    assert job.status == "failed"
+    shown = f"{job.failure_reason} {job.failure_detail}"
+    payloads = db.scalars(select(AuditEvent.payload).where(AuditEvent.entity_id == str(job.id))).all()
+    logged = [JsonFormatter().format(r) for r in caplog.records]
+    assert any("import_" in line for line in logged)
+    for text_ in (shown, str(payloads), *logged):
+        assert "12345678" not in text_, text_
+        assert "PRIVADO" not in text_, text_
 
 
 # --- confirmation -------------------------------------------------------------------------------------------------

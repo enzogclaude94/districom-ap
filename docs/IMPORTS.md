@@ -810,13 +810,14 @@ El admin de plataforma es admin del módulo (ARCHITECTURE §8). Cada tipo toma l
 | `GET /types` | `viewer` | Tipos visibles, con `can_import` |
 | `POST /` (multipart `file`, `import_type`, `snapshot_date`, `scope`, `scope_note` opcionales) | `operator` | Sube, detecta y analiza; 201 con el job (`pending`, `failed` o `duplicate`). Lo declarado queda en `metadata.declared` y lo hereda un reproceso |
 | `GET /` (`status`, `import_type`, `module`, `limit`, `offset`) | `viewer` | Jobs visibles; `module` deja solo los tipos de ese módulo y los archivos sin tipo reconocido (F1.3b) |
-| `GET /{id}`, `GET /{id}/rows` (`status`, `code`), `GET /{id}/issues` | `viewer` | Detalle con preview y contadores, filas del staging (`code`: solo las que tienen ese mensaje), issues ; en las filas, un `viewer` recibe solo número, estado, resultado, clave, entidad y mensajes: `raw` y `normalized` (celdas del archivo, que pueden traer nombres, CUIT, teléfonos y direcciones) solo para `operator` o `admin`, con otro schema (`ImportRowDetailOut`), no con nulos |
+| `GET /{id}`, `GET /{id}/rows` (`status`, `code`, `row_id`), `GET /{id}/issues` | `viewer` | Detalle con preview y contadores, filas del staging (`code`: solo las que tienen ese mensaje), issues ; en las filas, un `viewer` recibe solo número, estado, resultado, clave, entidad y mensajes: `raw` y `normalized` (celdas del archivo, que pueden traer nombres, CUIT, teléfonos y direcciones) solo para `operator` o `admin`, con otro schema (`ImportRowDetailOut`), no con nulos |
 | `GET /{id}/messages` | `viewer` | Mensajes del análisis agrupados por código, severidad y columna, con la cantidad de filas (F1.3b). Solo textos del adaptador, nunca valores de las filas |
 | `POST /{id}/confirm`, `POST /{id}/cancel` | `operator` | Confirma o descarta un job `pending` (409 `import_job_not_pending` si no lo está). 409 `import_decision_required` si el adaptador no puede probar qué reemplaza |
 | `POST /{id}/confirm` con `{decision, reason}` | `admin` | Responde una confirmación bloqueada (§5.3); `can_decide` en el detalle |
 | `POST /{id}/reprocess` | `admin` | Job nuevo sobre el mismo archivo |
+| `POST /{id}/recover` | `admin` del módulo (o de plataforma, sin tipo) | Da por interrumpido un job `processing` sin cambios hace 30 min y con el lock del tipo libre (§7.3); `can_recover` en el detalle |
 
-Errores: 413 `request_too_large` (supera `UPLOAD_MAX_SIZE_MB`), 422 `invalid_extension`, `invalid_scope`, `snapshot_in_future`, `decision_reason_required`, 409 `import_in_progress`, `import_decision_required`, `import_decision_not_needed`.
+Errores: 413 `request_too_large` (supera `UPLOAD_MAX_SIZE_MB`), 422 `invalid_extension`, `invalid_scope`, `snapshot_in_future`, `decision_reason_required`, 409 `import_in_progress`, `import_decision_required`, `import_decision_not_needed`, `import_job_not_final`, `import_file_in_progress`, `import_job_not_interrupted`.
 
 **Pantalla Importaciones (F1.3b)**, `/comercial/datos/importaciones`:
 - Subir: archivo, tipo (o detección automática), día de la foto (maestros) y alcance (ventas: completo o filtrado con la descripción de los filtros). Un alcance sin declarar se trata como filtrado: nunca reemplaza solo.
@@ -835,6 +836,19 @@ Errores: 413 `request_too_large` (supera `UPLOAD_MAX_SIZE_MB`), 422 `invalid_ext
   - En disco va con UUID bajo `UPLOAD_DIR`, nunca dentro del contenedor ni del webroot.
 - XLSX sin fórmulas evaluadas ni macros; protección contra XML malicioso y contra descompresión excesiva.
 - **PII** (nombre, dirección, teléfono, CUIT): nunca en logs ni en `audit_events`. Los logs del import llevan `job_id`, contadores y códigos de error.
+- **Fallas:** el job guarda un código (`failure_reason`) y un texto fijo; la excepción de un lector o adaptador nunca llega al job, a la auditoría ni al log, que registra solo su tipo (`test_imports_recovery.py::test_a_failure_never_carries_the_rows_content…`).
+
+**Auditoría de privacidad de Fase 1 (F1.8):**
+
+| Pantalla | `viewer` | `operator` / `admin` | URL | Logs y auditoría | Tests |
+|---|---|---|---|---|---|
+| Importaciones | jobs, contadores, mensajes y filas sin `raw` ni `normalized` | además `raw` y `normalized` de las filas (`ImportRowDetailOut`) | solo ids (`/importaciones/{id}?fila={row_id}`) | ids, contadores y códigos; nunca celdas | `test_import_rows_privacy.py` (4), `test_imports_api.py::test_a_quality_issue_opens_its_exact_row`, `test_imports_recovery.py` |
+| Mapeos | código, etiqueta, estado y la persona o cliente vinculado; nunca CUIT, dirección ni teléfono | lo mismo, y decide | solo ids | ids y estados; nunca etiquetas externas ni nombres | `test_mapping_review_api.py::test_a_viewer_sees_names_and_statuses_but_no_contact_data`, `test_customers_and_mappings.py::test_every_decision_is_audited_without_external_labels`, `test_mapping_review.py::test_the_re_resolution_audit_carries_ids_and_counts_only` |
+| Calidad | problema, origen (job y fila), sujeto por nombre; detalles filtrados | lo mismo, y cierra; la nota queda solo en el issue | solo ids (`?job_id=`) | ids y código; la nota nunca va a la auditoría | `test_quality_api.py::test_detail_has_safe_links_and_no_pii`, `::test_details_never_leave_as_stored`, `::test_logs_carry_no_pii` |
+| Maestros | código, nombre, zona, vendedor; nunca CUIT, dirección ni teléfono (D2 de F1.7) | además los datos de contacto | solo ids (`?tipo=`, `?motivo=`) | sin datos de contacto; motivos en la auditoría | `test_masters_api.py::test_viewer_never_receives_tax_id_address_or_phone`, `::test_operator_and_admin_receive_contact_data`, `::test_contact_data_stays_out_of_logs_and_audit` |
+
+Las búsquedas por nombre o código viajan en la query string de la API, que nunca llega al access log (`test_safe_logs.py::test_the_query_string_never_reaches_the_access_log`); las URLs de las pantallas llevan solo ids.
+
 - Los archivos reales nunca se commitean. Los fixtures de tests son **sintéticos** con la misma estructura: encabezados, tipos, BIFF7, cp1252, placeholders de CUIT, filas repetidas, tipos de comprobante.
 
 ## 10. Lo que Fase 1 no hace
