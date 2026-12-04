@@ -1152,7 +1152,10 @@ def postgresql_problems(target: Target, before: Snapshot) -> list[str]:
     if target.running is not None and target.running():
         problems.append("PostgreSQL is running: it was started while C10 verified repo2")
     if (target.data / "postmaster.pid").exists():
-        problems.append("postmaster.pid exists: PostgreSQL was started while C10 verified repo2")
+        # Neutral: a start by anybody during repo2, or a server that did not stop cleanly (the crash leaves it).
+        problems.append(
+            "postmaster.pid exists: PostgreSQL was started while C10 verified repo2, or it did not stop cleanly"
+        )
     now = Snapshot.read(target)
     if now != before:
         problems.append(f"the control file changed while C10 verified repo2 (state {now.state}, checkpoint "

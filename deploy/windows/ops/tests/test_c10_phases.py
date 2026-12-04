@@ -319,7 +319,8 @@ def test_the_final_phase_checks_the_same_token_and_everything_else_again(
     running = ws.Target(**{**target.__dict__, "running": lambda: True})
     problems = ws.revalidation(install, lock, owner, running, ws.Snapshot("shut down", "0/2000028", "1"))
     assert "PostgreSQL is running: it was started while C10 verified repo2" in problems
-    assert "postmaster.pid exists: PostgreSQL was started while C10 verified repo2" in problems
+    pid_file = "postmaster.pid exists: PostgreSQL was started while C10 verified repo2, or it did not stop cleanly"
+    assert pid_file in problems
     assert any(p.startswith("the control file changed") for p in problems)
 
 

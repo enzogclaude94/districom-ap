@@ -34,6 +34,8 @@ from backups_tests.test_c6_backups import app_sql, start, wait_result
 from districom_ops import (
     backup_tasks,
     database,
+    ntfs,
+    permissions,
     pg_maintenance,
     safety,
     services,
@@ -884,6 +886,12 @@ def test_the_suspension_is_effective_from_its_own_file_and_restored_without_touc
         assert during[0] == "off", during
         assert during[1] == "configuration file", during
         assert same_file(during[2], pg_maintenance.conf_file(STATE)), during
+        # C3 (absolute include accepted on 2026-12-04): the effective lists of the folder and of its file are the
+        # policy's, PostgreSQL READ and the stack READ_DELETE, protected.
+        acl = [p.describe() for p in permissions.verify(services.permission_policy(inst))
+               if "pg-maintenance" in p.path]  # fmt: skip
+        assert acl == [], acl
+        assert ntfs.read(pg_maintenance.folder(STATE)).protected
         workers = "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'autovacuum worker'"
         assert superuser_sql(workers) == "0"
         reasons = safety.start_blockers(write_block._window(inst), inst.ops.maintenance_max_minutes)

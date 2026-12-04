@@ -257,7 +257,7 @@ districom-ops services start
 ```
 
 **Autovacuum** (protocolo aprobado por Enzo el 2026-11-30, `pg_maintenance`):
-- `districom.conf` incluye `<raíz>/state/pg-maintenance/districom-maintenance.conf` con `include_if_exists`, que no cambia nada mientras el archivo no existe. `tasks install` agrega la línea a un clúster existente.
+- `districom.conf` incluye `<raíz>/state/pg-maintenance/districom-maintenance.conf` con `include_if_exists`, que no cambia nada mientras el archivo no existe. `tasks install` agrega la línea a un clúster existente. **Ruta absoluta, aceptada por Enzo el 2026-12-04:** el supervisor no tiene acceso a `pgdata` y debe poder borrar un archivo que quedó. Regla de C3 de la carpeta: PostgreSQL lee, el stack lee y borra (nunca escribe), protegida (nadie hereda); la cubren `tests/test_permissions_units.py` y, en Windows real, C10‑12.
 - Antes del corte, C10 escribe primero el journal (dueño, valor original y su origen) y después el archivo con `autovacuum = off`. Recarga la configuración y verifica en `pg_settings` el valor **y que viene de ese archivo**. Espera a lo sumo 120 s a los workers y **nunca los termina**: si queda alguno, no hay corte.
 - Después del apagado, con PostgreSQL detenido, borra el archivo. **`postgresql.auto.conf` nunca se toca.**
 - Todo arranque de PostgreSQL por DistriCom borra un archivo que haya quedado y verifica el valor original antes de borrar el journal. Mientras el journal exista, la aplicación no arranca.
@@ -288,7 +288,7 @@ Pruebas:
 - discos reales;
 - el bucket real y la duración de la subida y la verificación;
 - un día real de WAL en el i3‑9100;
-- autovacuum real entre el corte y el apagado, que daría FAIL;
+- autovacuum en el equipo: la suspensión y la restauración ya están verificadas en CI (C10‑12); falta medir la espera de los workers bajo carga real y observar otras actividades internas que escriban WAL entre el corte y el apagado (darían FAIL, el lado seguro);
 - la recuperabilidad (C7);
 - el cierre de jornada (C11).
 

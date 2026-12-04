@@ -779,7 +779,7 @@ Lo que estaba en `main` (`274ad4d`) antes de la revisión:
    - **Diagnóstico** en `state\wal-shutdown\` (solo administradores, regla nueva de C3). La evidencia de un PASS lista el segmento del corte y los `.history` en `repo1` y, para `repo2`, las copias descargadas en el diagnóstico. Re-hashearlas después prueba que no cambiaron, no que el remoto siga igual.
    - **`wal verify-shutdown`** es solo una prueba de administrador: vuelve a arrancar PostgreSQL, revierte el bloqueo y cierra la ventana. «Si algo no cierra… se arranca la base sin la app, se repite y se avisa» es de C11.
    - **Riesgos que quedan para C11 y C7:**
-     - autovacuum queda suspendido durante C10 (protocolo aprobado, abajo); cualquier otra actividad interna entre el corte y el apagado sigue dando FAIL (el lado seguro), y hay que observarlo en el equipo;
+     - ~~autovacuum, o cualquier actividad interna entre el corte y el apagado, da FAIL~~ (superado el 2026-11-30: autovacuum queda suspendido durante C10, ver el estado vigente abajo); cualquier otra actividad interna entre el corte y el apagado sigue dando FAIL (el lado seguro);
      - la duración del push y de la descarga en el enlace real es desconocida;
      - la carpeta de diagnóstico crece unos 16 MB por cierre: limpiarla es de C8 o C11;
      - para re-verificar la evidencia al arrancar, el supervisor necesita leer las copias que lista (en `repo1` y en `state\wal-shutdown\`), y hoy no tiene ese permiso: la recuperación automática quedaría bloqueada, que es el lado seguro. Lo resuelve C11;
@@ -829,7 +829,7 @@ Lo que estaba en `main` (`274ad4d`) antes de la revisión:
 
    **Suspensión temporal de autovacuum (protocolo aprobado por Enzo el 2026-11-30, `districom_ops/pg_maintenance.py`).**
    - `districom.conf` termina con un `include_if_exists` del archivo de mantenimiento. Mientras el archivo no existe, la línea no cambia nada: CI lo verifica con el valor original `on` y su origen por defecto. `tasks install` agrega la línea a un clúster existente.
-   - **Desvío del texto aprobado:** la línea usa una ruta absoluta, `<raíz>/state/pg-maintenance/districom-maintenance.conf`, y no una relativa al directorio de datos. Motivo: el supervisor (la cuenta del stack) no tiene acceso a `pgdata` y necesita borrar un archivo que haya quedado antes de arrancar PostgreSQL. Regla nueva de C3 para esa carpeta: PostgreSQL lee, el stack lee y borra pero nunca escribe, y nadie más hereda.
+   - **Ruta absoluta (desvío del texto aprobado, aceptado por Enzo el 2026-12-04):** la línea usa una ruta absoluta, `<raíz>/state/pg-maintenance/districom-maintenance.conf`, y no una relativa al directorio de datos. Motivo: el supervisor (la cuenta del stack) no tiene acceso a `pgdata` y necesita borrar un archivo que haya quedado antes de arrancar PostgreSQL. Regla nueva de C3 para esa carpeta: PostgreSQL lee, el stack lee y borra pero nunca escribe, y nadie más hereda. Las garantías de C3 se mantienen sin excepción: `READ_DELETE` no tiene bits de escritura de datos, atributos, permisos ni propietario. Lo prueban `tests/test_permissions_units.py` (la regla y lo que hereda un archivo de la carpeta) y, en Windows real, C10‑12 (la lista efectiva de la carpeta y del archivo según `permissions.verify`).
    - **Antes del corte**, con SQL todavía permitido:
      1. el journal `autovacuum-suspension.json`, primero, con el dueño, el valor original, su `source` y su `sourcefile`;
      2. después, el archivo con `autovacuum = off`;
@@ -858,7 +858,12 @@ Lo que estaba en `main` (`274ad4d`) antes de la revisión:
    - **Fase de red:** PostgreSQL queda detenido y `operations.lock` libre. Toda herramienta nueva que actúe sobre el servidor (la restauración de prueba de C7, el monitoreo de C8, el cierre de C11) debe consultar `wal_phase.refusal` o tomar `backup.lock`.
    - **C11 y la interrupción:** un `services stop` interrumpe a C10 y el cierre queda bloqueado para el administrador. C11 no debe reintentar solo ni tratar ese FAIL como un cierre.
    - **Arranque manual:** C11 debe tratar un arranque fuera de DistriCom como incidente.
-   - **Tiempos sin medir:** la duración real de `repo2` en el enlace del servidor y la espera de los workers de autovacuum con carga real.
+   - **Tiempos sin medir:** la duración real de `repo2` en el enlace del servidor.
+   - **Estado vigente de autovacuum (2026-12-04):**
+     - **implementado y verificado en CI:** la suspensión y la restauración, con valor y origen en PostgreSQL 17.6 (C10‑12, y C10‑8 sin `ALTER SYSTEM`);
+     - **pendiente de medición:** la espera de los workers bajo carga real (tope 120 s; si no terminan, no hay corte y C10 no empieza);
+     - **otras actividades internas** que escriban WAL entre el corte y el apagado (por ejemplo, un checkpoint o una lectura que escriba `FPI_FOR_HINT`) siguen dando FAIL, el lado seguro: se observan en el equipo, sin ampliar la lista;
+     - **validación física pendiente:** todo lo anterior en Windows 11 Pro y el equipo real.
    - **El supervisor no relee la evidencia:** sigue sin poder leer las copias que lista (riesgo ya anotado).
 
 ### C11. Cierre seguro de jornada

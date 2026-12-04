@@ -60,7 +60,7 @@ PENDING_C10 = {
     "DISK": "Discos reales del sistema y de backup (en CI: disco virtual)",
     "BUCKET": "Bucket real fuera del local, su red y el tiempo de subida y verificación de repo2 (en CI: carpeta local)",
     "TIMES": "Duración de C10 con un día real de WAL en el i3-9100",
-    "AUTOVACUUM": "Autovacuum u otra actividad interna real entre el corte y el apagado (daría FAIL: se observa en el equipo)",
+    "AUTOVACUUM": "Autovacuum en el equipo real: la suspensión y la restauración están verificadas en CI (C10-12); falta medir la espera de los workers bajo carga real (hasta 120 s, si no termina no hay corte) y observar otras actividades internas que escriban WAL entre el corte y el apagado (darían FAIL, el lado seguro)",
     "RECOVERY": "Recuperabilidad desde repo1 y repo2 (restauración real): C7; C10 no la prueba",
     "CLOSE": "Cierre de jornada y decisión ante un FAIL: C11, no autorizado",
 }

@@ -19,7 +19,7 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). C
   - se aprueba el orden con `repo2` después del apagado;
   - se documentan las garantías exactas: `repo2` certifica el WAL hasta el LSN de corte, y el WAL del apagado se verifica por separado, sin que sean garantías equivalentes. También se documenta lo que exigirán C7 y C11;
   - **`repo2` tiene un tope único** (`REPO2_SECONDS` = 1800 s) para el push, las descargas y el listado, y rclone tiene sus propios tiempos de red. Al llegar al tope, o si C10 se interrumpe, rclone se mata con todos sus hijos y el resultado es FAIL con ese motivo. Antes, con la red colgada, `operations.lock` podía quedar tomado más de 18 h;
-  - la liberación de `operations.lock` durante `repo2` y el protocolo de autovacuum quedaron propuestos.
+  - la liberación de `operations.lock` durante `repo2` y el protocolo de autovacuum quedaron propuestos (superado: aprobados e implementados, abajo).
 - **Aprobación de diseño de Enzo del 2026-11-30 (implementada):**
   - **Tres fases.** La local retiene `operations.lock` y `backup.lock`; un `services stop` ahí se rechaza en 10 s, como antes. La de red (`repo2`) retiene **solo `backup.lock`** y queda registrada en `state\wal-shutdown-phase.json`, que nunca decide solo: lo confirma el sistema operativo. En la final, C10 vuelve a tomar `operations.lock` y revalida el dueño, el token, la ventana, el bloqueo C9‑B, el registro y PostgreSQL (detenido y con el mismo `pg_controldata`).
   - **`services stop` interrumpe `repo2` sin esperar a la red.** rclone corre en un Job Object: se mata el árbol, se confirma que terminó y recién entonces se suelta `backup.lock`. Si C10 muere, Windows mata el árbol.
@@ -34,6 +34,7 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). C
     - todo arranque por DistriCom lo restaura y lo verifica antes de borrar el journal;
     - si no se puede mostrar restaurado, queda bloqueado;
     - `postgresql.auto.conf` nunca se toca y la lista cerrada no se amplía. C10‑8 ya no usa `ALTER SYSTEM`.
+  - **Revisión de Enzo del 2026-12-04:** se acepta la ruta absoluta del include, con las garantías de C3 (prueba unitaria de la regla y verificación de la lista efectiva en C10‑12). El diagnóstico de `postmaster.pid` en la fase final ahora es neutral: un arranque durante `repo2` o un apagado que no fue limpio; la detección y el FAIL no cambian.
   - **Riesgo documentado:** un arranque fuera de DistriCom con el archivo presente deja autovacuum apagado. Se detecta y la aplicación queda bloqueada hasta que un administrador lo restaura.
 - **Pruebas:**
   - C10‑U (unitarias: tope de `repo2`, fases y autovacuum, con sustitutos de rclone y de PostgreSQL) y 42 mutaciones detectadas (las 18 anteriores y 24 nuevas);
@@ -45,7 +46,7 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). C
   - Windows 11 Pro y discos reales;
   - el bucket real;
   - los tiempos reales;
-  - la espera de los workers de autovacuum con carga real;
+  - autovacuum: la suspensión y la restauración están verificadas en CI; falta medir la espera de los workers bajo carga real y observar otras actividades internas entre el corte y el apagado (darían FAIL);
   - la recuperabilidad (C7);
   - el cierre de jornada (C11).
 
