@@ -37,6 +37,7 @@ from app.platform.imports.registry import (
 from app.platform.imports.workbook import Workbook
 from app.platform.mappings import service as mappings
 from app.platform.mappings.models import ExternalEntityMapping
+from app.platform.quality.models import DataQualityIssue
 from app.platform.quality.service import record_issue, resolve_open
 
 TYPE_KEY = "commercial.store_sys.customers"
@@ -278,16 +279,17 @@ class CustomersAdapter:
         _check_snapshot(db, snapshot)
         outcomes: list[RowOutcome] = []
         seen: set[str] = set()
+        issues = _OpenIssues(db)
         for row in rows:
             assert row.normalized is not None
-            outcome, customer_id = self._write_row(db, context, row.normalized, snapshot)
+            outcome, customer_id = self._write_row(db, context, row.normalized, snapshot, issues)
             seen.add(row.normalized["code"])
             outcomes.append(RowOutcome(row.id, outcome, "customer", customer_id))
         self._flag_missing(db, context, seen)
         return outcomes
 
     def _write_row(
-        self, db: Session, context: ConfirmContext, record: dict[str, Any], snapshot: date
+        self, db: Session, context: ConfirmContext, record: dict[str, Any], snapshot: date, issues: "_OpenIssues"
     ) -> tuple[str, int | None]:
         key = customer_key(record["code"])
         resolution = mappings.resolve(db, key)
@@ -328,26 +330,33 @@ class CustomersAdapter:
             )
             return "unchanged", None
 
-        moved = self._zone(db, context, customer.id, record, snapshot)
-        moved |= self._seller(db, context, customer.id, record, snapshot)
-        resolve_open(
+        moved = self._zone(db, context, customer.id, record, snapshot, issues)
+        moved |= self._seller(db, context, customer.id, record, snapshot, issues)
+        issues.resolve(
             db,
             "commercial.customer.missing_from_master",
             f"customer:{customer.id}",
-            user_id=None,
             note=f"Volvió a aparecer en la foto del job {context.job_id}",
         )
         if outcome == "unchanged" and moved:
             outcome = "updated"
         return outcome, customer.id
 
-    def _zone(self, db: Session, context: ConfirmContext, customer_id: int, record: dict[str, Any], day: date) -> bool:
+    def _zone(
+        self,
+        db: Session,
+        context: ConfirmContext,
+        customer_id: int,
+        record: dict[str, Any],
+        day: date,
+        issues: "_OpenIssues",
+    ) -> bool:
         dedupe = f"customer:{customer_id}"
         if record["zone"] is None:
             result = assignments.apply_zone(
                 db, customer_id, None, snapshot=day, job_id=context.job_id, user_id=context.user_id
             )
-            record_issue(
+            issues.record(
                 db,
                 "commercial.customer.without_zone",
                 dedupe,
@@ -361,13 +370,17 @@ class CustomersAdapter:
         result = assignments.apply_zone(
             db, customer_id, zone.id, snapshot=day, job_id=context.job_id, user_id=context.user_id
         )
-        resolve_open(
-            db, "commercial.customer.without_zone", dedupe, user_id=None, note=f"Zona en el job {context.job_id}"
-        )
+        issues.resolve(db, "commercial.customer.without_zone", dedupe, note=f"Zona en el job {context.job_id}")
         return result in (assignments.OPENED, assignments.CHANGED)
 
     def _seller(
-        self, db: Session, context: ConfirmContext, customer_id: int, record: dict[str, Any], day: date
+        self,
+        db: Session,
+        context: ConfirmContext,
+        customer_id: int,
+        record: dict[str, Any],
+        day: date,
+        issues: "_OpenIssues",
     ) -> bool:
         dedupe = f"customer:{customer_id}"
         if record["seller"] is None:
@@ -382,7 +395,7 @@ class CustomersAdapter:
                 job_id=context.job_id,
                 user_id=context.user_id,
             )
-            record_issue(
+            issues.record(
                 db,
                 "commercial.customer.without_salesperson",
                 dedupe,
@@ -406,12 +419,8 @@ class CustomersAdapter:
             job_id=context.job_id,
             user_id=context.user_id,
         )
-        resolve_open(
-            db,
-            "commercial.customer.without_salesperson",
-            dedupe,
-            user_id=None,
-            note=f"Vendedor en el job {context.job_id}",
+        issues.resolve(
+            db, "commercial.customer.without_salesperson", dedupe, note=f"Vendedor en el job {context.job_id}"
         )
         return result in (assignments.OPENED, assignments.CHANGED)
 
@@ -437,6 +446,39 @@ class CustomersAdapter:
                 entity_id=entity_id,
                 details={"customer_id": entity_id},
             )
+
+
+# The customer issues a master import closes when their condition goes away.
+CLOSED_BY_MASTER = (
+    "commercial.customer.missing_from_master",
+    "commercial.customer.without_zone",
+    "commercial.customer.without_salesperson",
+)
+
+
+class _OpenIssues:
+    """The open customer issues this import may close, read once (F1.8). Most customers have none, and asking per
+    row was three SELECTs a customer. An issue the import records is added, so a later row of the same customer still
+    closes it; one closed meanwhile from Calidad is simply not found open by `resolve_open`."""
+
+    def __init__(self, db: Session) -> None:
+        self.keys: set[tuple[str, str]] = {
+            (code, key)
+            for code, key in db.execute(
+                select(DataQualityIssue.code, DataQualityIssue.dedupe_key).where(
+                    DataQualityIssue.code.in_(CLOSED_BY_MASTER), DataQualityIssue.status == "open"
+                )
+            ).all()
+        }
+
+    def record(self, db: Session, code: str, dedupe_key: str, **kwargs: Any) -> None:
+        record_issue(db, code, dedupe_key, **kwargs)
+        self.keys.add((code, dedupe_key))
+
+    def resolve(self, db: Session, code: str, dedupe_key: str, *, note: str) -> None:
+        if (code, dedupe_key) in self.keys:
+            resolve_open(db, code, dedupe_key, user_id=None, note=note)
+            self.keys.discard((code, dedupe_key))
 
 
 def flag_unmapped_seller(db: Session, mapping: ExternalEntityMapping, job_id: int, origin: str) -> None:
