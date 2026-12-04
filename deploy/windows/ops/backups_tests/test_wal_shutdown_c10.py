@@ -48,7 +48,7 @@ from districom_ops import wal_shutdown as ws
 from districom_ops.maintenance import open_stopping_tasks
 from districom_ops.oplock import LockBusy, OperationLock
 from districom_ops.oplog import Event, Kind, OperationsLog
-from services_tests.test_c2_services import CONFIG, CTX, ROOT, cli, superuser_sql, wait_until
+from services_tests.test_c2_services import CONFIG, CTX, ROOT, cli, powershell, superuser_sql, wait_until
 from tests.test_c10_repo2_limits import STAND_IN, alive, pids, stand_in
 
 STATE = ROOT / "state"
@@ -304,9 +304,23 @@ def test_a_read_after_the_cut_writes_fpi_for_hint_and_fails() -> None:
 # --- C10-4: not a clean shutdown -------------------------------------------------------------------------------
 
 
+def postgres_children(pid: int) -> list[int]:
+    found = powershell(
+        f"Get-CimInstance Win32_Process -Filter \"ParentProcessId={pid} AND Name='postgres.exe'\""
+        " | ForEach-Object { $_.ProcessId }"
+    )
+    return [int(line) for line in found.split()]
+
+
 def kill_postgresql() -> None:
     pid = int((install().pg_data / "postmaster.pid").read_text("utf-8").splitlines()[0])
+    # Test robustness only: a backend that outlives its postmaster keeps the shared memory and the next start
+    # refuses ("pre-existing shared memory block"), so every child is killed and confirmed gone.
+    children = postgres_children(pid)
     subprocess.run(["taskkill.exe", "/T", "/F", "/PID", str(pid)], capture_output=True, check=False)  # noqa: S607
+    for child in children:
+        subprocess.run(["taskkill.exe", "/F", "/PID", str(child)], capture_output=True, check=False)  # noqa: S607
+    wait_until(lambda: not any(alive(p) for p in [pid, *children]), 60, "a PostgreSQL process outlived the kill")
     wait_until(lambda: not database.ready(install()), 60, "PostgreSQL still answers after being killed")
     # The service notices that its server died and stops: only then can it be started again.
     winservice.wait_for(database.PG_SERVICE, {winservice.State.STOPPED}, 120)
