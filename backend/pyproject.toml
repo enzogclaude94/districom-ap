@@ -82,4 +82,6 @@ ignore_imports = [
     "app.platform.imports.readers.xls -> xlrd",
     "app.platform.imports.readers.xlsx -> openpyxl",
     "app.platform.imports.readers.text -> csv",
+    # The demo (F1.8) writes synthetic files; it never reads one: what it writes goes through the readers.
+    "app.modules.commercial.demo.files -> openpyxl",
 ]

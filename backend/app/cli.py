@@ -10,6 +10,8 @@ Each command prints the job's id, status and counters as JSON, never row values.
 
 `commercial seed-config` (F1.2) loads the commercial configuration Enzo confirmed (zone rules, price lists, document
 types, no-purchase reasons): it only inserts what is missing, never changes a row an admin edited.
+`commercial demo --email ... [--seed N --customers N --products N]` (F1.8) loads a reproducible synthetic month
+through the real import pipelines, on a database without imports; it prints the fingerprint of the result.
 
 `reset-password --email ...` (S2) gives a user a temporary password and closes all their sessions: the way back in
 when nobody who can administer users can log in. The password is printed once on stdout, never logged.
@@ -175,9 +177,31 @@ def _imports(args: argparse.Namespace) -> int:
 def _commercial(args: argparse.Namespace) -> int:
     from app.modules.commercial.config.seed import seed_config
 
+    if args.action == "demo":
+        return _demo(args)
     with _session() as db:
         result = seed_config(db)
     sys.stdout.write(json.dumps({"inserted": vars(result)}) + "\n")
+    return 0
+
+
+def _demo(args: argparse.Namespace) -> int:
+    import app.api.v1.router  # noqa: F401  (composition root: installs the modules and their import types)
+    from app.modules.commercial.demo.generator import DemoError, generate, summary
+
+    with _session() as db:
+        user = db.scalar(select(User).where(User.email == args.email, User.active.is_(True)))
+        if user is None:
+            logger.error("demo_failed", extra={"reason": "unknown or inactive user"})
+            return 1
+        try:
+            result = generate(
+                db, user, get_settings(), seed=args.seed, n_customers=args.customers, n_products=args.products
+            )
+        except (DemoError, AppError) as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 1
+    sys.stdout.write(json.dumps(summary(result)) + "\n")
     return 0
 
 
@@ -226,9 +250,16 @@ def main(argv: list[str] | None = None) -> int:
     recover = actions.add_parser("recover", help="Pasar a failed los jobs interrumpidos en processing")
     recover.add_argument("--older-than-minutes", type=int, default=30)
     imports_cmd.set_defaults(func=_imports)
-    commercial = sub.add_parser("commercial", help="Inteligencia Comercial: configuración")
+    commercial = sub.add_parser("commercial", help="Inteligencia Comercial: configuración y demo")
     commercial_actions = commercial.add_subparsers(dest="action", required=True)
     commercial_actions.add_parser("seed-config", help="Cargar la configuración confirmada (solo agrega lo que falta)")
+    demo = commercial_actions.add_parser(
+        "demo", help="Cargar una demo sintética reproducible por los pipelines reales (base sin importaciones)"
+    )
+    demo.add_argument("--email", required=True, help="Usuario que importa y decide (admin del módulo)")
+    demo.add_argument("--seed", type=int, default=1)
+    demo.add_argument("--customers", type=int, default=300)
+    demo.add_argument("--products", type=int, default=80)
     commercial.set_defaults(func=_commercial)
     args = parser.parse_args(argv)
     result: int = args.func(args)

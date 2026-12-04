@@ -595,7 +595,7 @@ Diseñados desde las queries previstas; se revisan con `EXPLAIN ANALYZE` al impl
 ## 12. Datos de prueba y demo (estrategia)
 
 - **Fixtures de tests:** archivos **sintéticos** con la estructura exacta de los exports reales (BIFF7 cp1252, encabezados crudos, placeholders de CUIT, filas repetidas, tipos de comprobante). Se generan con un script reproducible (`xlwt` solo en desarrollo) y se versionan en `backend/tests/fixtures/imports/`. **Nunca** datos reales de clientes.
-- **Demo (F1.8):** el generador de datos ficticios (`scripts/seed_demo_data.py --seed 42`) **pasa por el pipeline de importación** generando esos mismos formatos. Los patrones para métricas se definen cuando se diseñen las fases de analítica.
+- **Demo (F1.8):** `uv run python -m app.cli commercial demo --email ... [--seed N --customers N --products N]` (`app/modules/commercial/demo/`) escribe archivos sintéticos con la estructura de los exports reales y los pasa por el **pipeline de importación real** (subir → analizar → confirmar); las decisiones posteriores (vendedores, clasificación de productos, cliente genérico, un issue ignorado) pasan por los mismos servicios que las pantallas. No inserta hechos finales a mano. Misma semilla y escala ⇒ mismo resultado canónico (huella sin ids ni instantes, probada en `test_demo.py`). Se niega en producción y sobre una base con importaciones (`docs/IMPORTS.md §7.6`). Los patrones para métricas se definen cuando se diseñen las fases de analítica.
 - **Producción:** DistriCom empieza su historia el día de la puesta en marcha; la carga histórica es una decisión aparte (ADR 014 §2.13).
 
 ## 13. Rendiciones (`settlements`, R1–R9)
