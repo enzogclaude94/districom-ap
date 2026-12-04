@@ -222,8 +222,9 @@ function DecisionForm({
  * confirming would do, and the result once loaded. Confirming is one synchronous request: while it runs, the page
  * says so and nothing can be sent twice.
  */
-export function ImportDetailView({ jobId }: { jobId: number }) {
+export function ImportDetailView({ jobId, rowId }: { jobId: number; rowId?: number }) {
   const queryClient = useQueryClient();
+  const router = useRouter();
   const job = useQuery({
     queryKey: [...importsQueryKey, "job", jobId],
     queryFn: () => importsApi.get(jobId),
@@ -345,6 +346,23 @@ export function ImportDetailView({ jobId }: { jobId: number }) {
         description={`${typeLabel(detail.import_type, detail.import_type_name)} · importación #${detail.id}`}
         actions={<Badge tone={STATUS_TONES[detail.status]}>{STATUS_LABELS[detail.status]}</Badge>}
       />
+
+      {rowId !== undefined && (
+        <Card className="border-warning/40">
+          <CardHeader>
+            <CardTitle>Fila señalada desde Calidad</CardTitle>
+            <CardDescription>
+              La fila del archivo a la que apunta el problema, con lo que dijo la revisión.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <ImportRows jobId={jobId} rowId={rowId} />
+            <Button variant="secondary" size="sm" onClick={() => router.replace(importHref(jobId))}>
+              Ver toda la importación
+            </Button>
+          </CardContent>
+        </Card>
+      )}
 
       {detail.status === "failed" && (
         <Card className="border-danger/30">

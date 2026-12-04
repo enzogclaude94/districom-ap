@@ -174,6 +174,7 @@ export interface JobFilters {
 export interface RowFilters {
   status?: ImportRowStatus;
   code?: string;
+  row_id?: number;
   limit: number;
   offset: number;
 }

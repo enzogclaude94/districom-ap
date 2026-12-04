@@ -807,9 +807,19 @@ def stored_file_path(settings: Settings, file: ImportFile) -> Path:
 
 
 def staged_rows(
-    db: Session, job_id: int, status: str | None, offset: int, limit: int, code: str | None = None
+    db: Session,
+    job_id: int,
+    status: str | None,
+    offset: int,
+    limit: int,
+    code: str | None = None,
+    row_id: int | None = None,
 ) -> tuple[Sequence[ImportRow], int]:
+    """A page of the job's staged rows. `row_id` finds one row by its identity, always within this job (F1.8: the
+    row a Calidad issue points at; the row number alone repeats across sheets)."""
     query = select(ImportRow).where(ImportRow.job_id == job_id)
+    if row_id is not None:
+        query = query.where(ImportRow.id == row_id)
     if status is not None:
         query = query.where(ImportRow.status == status)
     if code is not None:

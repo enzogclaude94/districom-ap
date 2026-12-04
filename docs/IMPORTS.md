@@ -616,7 +616,12 @@ Los códigos de Comercial llevan el prefijo `commercial.`. Ningún cierre ocurre
   - a la importación para `fix=import`;
   - al registro exacto en Maestros para `fix=masters` (F1.7, §7.2). Calidad no edita nada.
 - El detalle de una importación enlaza a sus problemas (`?job_id=`).
-- No resalta la fila del staging: se muestra «fila N» con enlace a la importación. El deep‑link o filtro por `row_id` o número de fila queda para F1.8 (D3).
+- **Deep‑link a la fila (F1.8):** un problema con `row_id` enlaza a `/comercial/datos/importaciones/{job}?fila={row_id}`.
+  - La identidad técnica es `row_id` (`GET /imports/{id}/rows?row_id=`, filtrado dentro del job), nunca el número de fila, que se repite entre hojas.
+  - La pantalla muestra «Hoja «X», fila N», resalta la fila (`aria-current`) y ofrece «Ver toda la importación».
+  - Funciona desde una URL directa y después de recargar, porque la fila vive en la URL.
+  - La URL lleva solo ids; un `row_id` de otro job devuelve vacío («Esa fila no es de esta importación.»).
+  - El viewer ve la fila sin `raw` ni `normalized`, como en el resto del staging.
 
 **Rendimiento** (copia descartable con 10.794 issues):
 - la página por defecto, 14 ms con 5 consultas;

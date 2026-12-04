@@ -18,7 +18,9 @@ import { IMPORT_TYPES } from "./labels";
 const selectClass =
   "flex h-9 w-full rounded-md border border-border bg-surface px-3 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50";
 
-export const importHref = (id: number) => `/comercial/datos/importaciones/${id}`;
+/** The import's screen; with `rowId`, opened on that staged row (F1.8: a Calidad issue points at it by its id). */
+export const importHref = (id: number, rowId?: number | null) =>
+  `/comercial/datos/importaciones/${id}${rowId ? `?fila=${rowId}` : ""}`;
 
 /**
  * Step 1 of an import: choose the file as STORE SYS exported it, say what DistriCom cannot read from it (the day of

@@ -223,11 +223,14 @@ def list_rows(
     user: CurrentUser,
     status: Annotated[str | None, Query(pattern="^(" + "|".join(ROW_STATUSES) + ")$")] = None,
     code: Annotated[str | None, Query(max_length=80, description="Solo filas con este código de mensaje")] = None,
+    row_id: Annotated[
+        int | None, Query(gt=0, description="Solo esa fila del staging (si es de esta importación)")
+    ] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> ImportRowDetailPage | ImportRowPage:
     job = service.get_job(db, user, job_id)
-    rows, total = service.staged_rows(db, job_id, status, offset, limit, code)
+    rows, total = service.staged_rows(db, job_id, status, offset, limit, code, row_id)
     if _sees_raw_rows(user, job):
         return ImportRowDetailPage(
             items=[
