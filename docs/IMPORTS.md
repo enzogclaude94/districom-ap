@@ -758,6 +758,41 @@ Un reintento es seguro. Lo que falló no escribió nada, el archivo idéntico so
 
 No hay otro estado (CHECK `import_jobs.status`), y los terminales nunca cambian.
 
+### 7.4 Matriz de invariantes (F1.8)
+
+Cada invariante de Fase 1 tiene al menos un test que lo prueba contra PostgreSQL real.
+
+| Invariante | Dónde se garantiza | Tests |
+|---|---|---|
+| El mismo archivo dos veces no duplica | identidad del import (§5.1), también bajo el lock al confirmar | `test_imports_pipeline.py::test_same_file_twice_is_a_duplicate_and_counts_do_not_change`, `::test_two_pending_jobs_of_the_same_file_confirm_once`; `test_import_sales.py`, `test_import_no_purchase.py`, `test_import_identity.py` |
+| El mismo contenido con otra identidad sigue las reglas del tipo | maestros por fecha de foto, ventas por scope, el resto por sha256 (§5.1–5.2) | `test_import_identity.py` (7 casos); `test_imports_pipeline.py::test_same_content_reuploaded_after_a_change_is_idempotent_per_row` |
+| Ventas: reemplazo por período y scope | §5.3 | `test_import_sales.py` (reemplazo total, parcial, día no cubierto, scope filtrado, decisión de admin) |
+| AXUM: toda superposición la decide un admin | §5.4 | `test_import_no_purchase.py::test_any_overlap_waits_for_an_admin`, `::test_an_admin_replaces…`, `::test_an_admin_loads_an_overlapping_file_as_additional` |
+| Una foto de maestro no reescribe historia anterior | `snapshot_out_of_order`; vigencias que se cierran, nunca se editan | `test_import_customers.py::test_an_older_snapshot_is_refused`, `::test_zone_and_seller_changes_close_and_open_history`; `test_import_products.py::test_an_older_snapshot_is_refused`; `test_reprocess_contract.py` |
+| Mappings exactos, sin fuzzy | clave `(tipo, sistema, namespace, código)`; el nombre nunca resuelve | `test_customers_and_mappings.py::test_master_refresh_never_touches_decided_flags_and_names_never_match_fuzzily`; `test_mapping_review.py::test_a_different_code_is_not_adopted_even_with_the_same_name`, `::test_another_source_or_namespace…` |
+| Los huérfanos se adoptan bien | solo por identidad exacta, al crearse el mapping (§6.4) | `test_mapping_review.py::test_a_sale_before_its_master_is_adopted…`, `::test_a_document_before_its_master…`, `::test_a_pending_mapping_adopts_the_mapping_id_but_no_customer`, `::test_a_superseded_orphan_is_adopted_like_a_current_one` |
+| Calidad no revive filas cerradas | un issue cerrado nunca se reabre; la condición abre uno nuevo (§7.1) | `test_quality_lifecycle.py::test_a_closed_issue_is_never_reopened_the_condition_opens_a_new_one` |
+| Las importaciones no pisan decisiones manuales de mappings | `observe` solo refresca etiqueta y último job | **`test_import_invariants.py`** (nuevo en F1.8: confirmado, reasignado, excluido y rechazado sobreviven a una importación posterior y sus hechos nuevos siguen la decisión) |
+| Productos fuente no pisan lo canónico | el adaptador escribe solo campos `source_*` | `test_import_products.py::test_a_reimport_refreshes_only_source_fields_and_never_canonical_decisions`; `test_catalog.py::test_reimport_updates_source_only_and_never_canonical` |
+| Clientes fuente no pisan flags manuales | genérico y activo son de DistriCom | `test_customers_and_mappings.py::test_master_refresh_never_touches_decided_flags…`; `test_reprocess_contract.py::test_a_customer_master_reprocessed…` |
+| Asignaciones y precios conservan historia | vigencias `valid_from`/`valid_to`, sin borrado | `test_import_customers.py::test_zone_and_seller_changes_close_and_open_history`, `::test_two_snapshots_of_the_same_day_void_the_first_change`; `test_catalog.py::test_price_history`; `test_import_products.py::test_prices_feed_the_confirmed_list_and_keep_their_history` |
+
+### 7.5 Concurrencia de las pantallas de Fase 1 (F1.8)
+
+Nada se pisa en silencio ni se aplica dos veces. Cada operación usa uno o más de estos mecanismos:
+
+| Operación | Lock | Chequeo de versión | 409 | Idempotencia | Test de carrera |
+|---|---|---|---|---|---|
+| Confirmar una importación | claim `FOR UPDATE` del job (`pending` → `processing`) y lock consultivo por tipo (§5.5) | estado del job | `import_job_not_pending`, `import_in_progress` | archivo idéntico → `duplicate` bajo el lock | `test_imports_pipeline.py::test_confirmations_of_one_type_are_serialized`, `::test_two_pending_jobs_of_the_same_file_confirm_once` |
+| Decidir una superposición (AXUM, ventas bloqueadas) | el mismo claim: la decisión viaja con la confirmación | estado del job | `import_job_not_pending` | una sola decisión aplicada | `test_concurrency.py::test_two_admins_deciding_the_same_axum_overlap_apply_it_once` |
+| Reprocesar | — | un job abierto por archivo y tipo | `import_file_in_progress`, `import_job_not_final` | — | `test_imports_recovery.py` |
+| Dar por interrumpida | `FOR UPDATE` del job + `pg_try_advisory_xact_lock` del tipo | 30 min sin cambios | `import_job_not_interrupted`, `import_in_progress` | sobre un job ya `failed` no hace nada | `test_imports_recovery.py` |
+| Decidir un mapping (confirmar, reasignar, excluir, rechazar, lote) | `FOR UPDATE` del mapping | `expected_status` | `mapping_changed` con el estado actual | volver a decidir lo mismo no re-resuelve hechos | `test_mapping_review.py::test_a_decision_holds_the_row_and_a_stale_one_is_refused`; `test_mapping_review_api.py::test_a_decision_taken_in_another_tab_is_never_overwritten` |
+| Cerrar un issue de Calidad | `FOR UPDATE` del issue | debe seguir `open` | `issue_not_open` con el estado actual | un solo evento de auditoría | `test_concurrency.py::test_two_people_closing_the_same_quality_issue_close_it_once` |
+| Editar Maestros (zonas, reglas, listas, categorías, tipos de comprobante, motivos, productos, familias) | `FOR UPDATE` de la fila | `expected_updated_at` (la versión que leyó la pantalla) | `changed_meanwhile` | un solo cambio auditado | `test_concurrency.py::test_two_admins_saving_the_same_master_version_never_overwrite_each_other` |
+| Flags de clientes | `FOR UPDATE` del cliente | `expected_updated_at` | `changed_meanwhile` | — | `test_concurrency.py::test_two_admins_flagging_the_same_customer_never_overwrite_each_other` |
+| Altas en Maestros | índice único | — | `*_taken` | — | `test_masters_screen_api.py` |
+
 ## 8. Permisos (D‑I)
 
 | Acción | Rol en `commercial` |
