@@ -793,6 +793,31 @@ Nada se pisa en silencio ni se aplica dos veces. Cada operación usa uno o más 
 | Flags de clientes | `FOR UPDATE` del cliente | `expected_updated_at` | `changed_meanwhile` | — | `test_concurrency.py::test_two_admins_flagging_the_same_customer_never_overwrite_each_other` |
 | Altas en Maestros | índice único | — | `*_taken` | — | `test_masters_screen_api.py` |
 
+### 7.6 Demo reproducible (F1.8)
+
+`uv run python -m app.cli commercial demo --email ADMIN [--seed 1] [--customers 300] [--products 80]` carga un mes
+sintético (octubre de 2026) **por el pipeline real**: escribe XLSX con la estructura de los exports (§3.2–§3.6) y
+cada uno pasa por subir → analizar → confirmar como cualquier importación. Las decisiones posteriores usan los mismos
+servicios que las pantallas. No inserta hechos finales a mano.
+
+- **Orden:** `seed-config` → clientes y artículos (foto del 30/09) → ventas FULL del mes → comprobantes → AXUM →
+  decisiones → clientes y artículos (foto del 15/10, con cambios de zona y vendedor, precios nuevos, dos clientes que
+  ya compraban y un producto que ya se vendía, y un cliente que sale del maestro).
+- **Decisiones:** cinco preventistas (empleados con la función) vinculados a sus códigos de STORE SYS y AXUM; la
+  boca de expendio excluida como pseudo‑vendedor; los productos clasificados en Maestros (los del rubro VARIOS
+  quedan sin categoría); el consumidor final marcado genérico; un issue ignorado con nota.
+- **Lo que queda en Calidad, a propósito:** zona sin configurar (MISA), vendedor y preventista sin vincular, lista de
+  precios desconocida, tipo de comprobante sin clasificar, motivo nuevo sin categoría, código de cliente sin maestro,
+  códigos AXUM sin vincular, cliente sin zona ni vendedor, cliente que salió del maestro; y cerrados: los de
+  vendedores vinculados, los huérfanos adoptados, el producto que llegó al maestro.
+- **Reproducible:** todo sale de `random.Random(seed)` sobre fechas fijas. Imprime la huella del resultado canónico
+  (SHA‑256 sin ids ni instantes) y sus conteos; misma semilla y escala ⇒ misma huella (`test_demo.py` vacía la base y
+  la vuelve a generar).
+- **Seguro:** se niega en `APP_ENV=production` y sobre una base que ya tiene importaciones. Ningún valor sale de un
+  archivo real (nombres inventados con el código, CUIT vacío, «CALLE DEMO N»).
+- Con la escala por defecto y `--seed 42` deja 302 clientes, 81 productos, 5.950 líneas de venta, 2.382 comprobantes
+  y 1.803 no compras (huella `b62dd46f…`, igual en dos bases nuevas): alcanza para diseñar la Fase 2.
+
 ## 8. Permisos (D‑I)
 
 | Acción | Rol en `commercial` |
@@ -826,6 +851,21 @@ Errores: 413 `request_too_large` (supera `UPLOAD_MAX_SIZE_MB`), 422 `invalid_ext
 - Historial: fecha, archivo, reporte, usuario, estado, filas y resultado, con acceso al detalle.
 
 **Rendimiento medido con el export real de ventas de octubre (7414 líneas, local, a través del proxy de Next.js):** subir y analizar 2,9 s; confirmar 4,7 s. Antes de F1.3b la confirmación tardaba 206 s porque la plataforma escribía el resultado de cada fila con su propio `UPDATE` ORM, cuadrático en las filas; ahora es un `UPDATE` masivo por clave primaria. Un test de 7500 líneas por la API cuida que no vuelva.
+
+**Rendimiento de Fase 1, medido en F1.8** (HTTP local en proceso; los tiempos varían ±20 % entre corridas):
+
+| Operación | Datos reales | Sintético grande (`commercial demo`, 5.000 clientes) |
+|---|---|---|
+| Clientes: subir+analizar / confirmar | 0,3 s / 8,5 s (820; antes 11,0 s) | confirmar 62,8 s (5.001 filas, primera foto); segunda foto 34,9 s |
+| Artículos | 0,1 s / 1,5 s (281) | 2,0 s (401) |
+| Ventas | 2,6 s / 4,2 s (7.414) | 66,8 s (97.999 líneas) |
+| Comprobantes | 0,1 s / 0,5 s (182) | 99,9 s (39.054; 15.916 en 37,4 → 33,0 s tras F1.8) |
+| AXUM | 0,9 s / 1,1 s (2.767 filas, 1.271 no compras) | 41,0 s (64.170 filas) |
+| Lecturas de pantalla | 8–48 ms | 8–60 ms; mensajes de una importación de 98.000 filas 317 ms |
+
+- **Qué se cambió por evidencia** (perfil y conteo de sentencias, misma base y mismo archivo): el maestro de clientes ejecutaba ~26 sentencias por fila. Los sistemas fuente se leen una vez por sesión, el upsert de un mapping devuelve la fila completa (sin SELECT extra), un mapping recién creado no re‑resuelve hechos que no adoptó y los issues de cliente abiertos se leen una vez por importación: primera foto de 11,7 s y 21.179 sentencias a 7,9 s y 12.467; foto siguiente de 8,3 s y 15.895 a 5,7 s y 8.823. Los comprobantes leen cada tipo una vez por importación: 63.729 → 47.816 sentencias.
+- **Lo que queda, explicado:** el costo es lineal y por fila (cada cliente resuelve su mapping, su zona y su vendedor con historia; cada comprobante verifica su clave). No hay consultas cuadráticas. Con los volúmenes reales (un maestro por mes, un mes de ventas) todo confirma en segundos; un volumen 10 veces mayor sigue siendo un pedido síncrono de uno o dos minutos. Si llegara a hacer falta, el siguiente paso es resolver por lote dentro del adaptador, no una cola.
+- Ninguna lectura de pantalla necesitó índice nuevo. Sin migración.
 
 ## 9. Seguridad y privacidad
 
