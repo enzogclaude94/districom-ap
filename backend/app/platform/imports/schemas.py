@@ -85,6 +85,7 @@ class ImportJobDetail(BaseModel):
     can_confirm: bool
     can_decide: bool  # an admin of the type's module, who may answer a blocked confirmation
     can_reprocess: bool
+    can_recover: bool = False  # an admin, on a `processing` job stale for 30 minutes (F1.8)
 
 
 class ConfirmRequest(BaseModel):

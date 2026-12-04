@@ -177,7 +177,7 @@ export function QualityDetailView({ issueId }: { issueId: number }) {
             <Fact label="Última vez">{formatDateTime(i.last_seen_at)}</Fact>
             <Fact label="Origen">
               {origin && i.source.job_id !== null ? (
-                <Link href={importHref(i.source.job_id)} className="underline underline-offset-2">
+                <Link href={importHref(i.source.job_id, i.source.row_id)} className="underline underline-offset-2">
                   {origin}
                 </Link>
               ) : (

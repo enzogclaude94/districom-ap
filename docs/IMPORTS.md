@@ -519,15 +519,7 @@ Alcance: solo `customer/STORE_SYS/customer`, en `sale_lines` y en `documents` (e
 
 Cómo se abre, se cuenta y se cierra cada código, y la pantalla Calidad: §7.1.
 
-**Reproceso:**
-- **Re‑resolver:** cada decisión sobre un mapping completa (o desvincula) sus hechos en la misma transacción (§6.4).
-- **Reprocesar un job** (solo admin):
-  - crea un job nuevo con `reprocess_of_job_id`;
-  - lee otra vez el archivo guardado con el lector y el adaptador actuales (ADR 014 §2.11 admite staging o archivo; F1.1b usa siempre el archivo, que nunca cambia, así un arreglo del lector también se aplica);
-  - aplica las mismas claves naturales (y §5.3 para ventas);
-  - el job original queda intacto.
-  - no aplica el chequeo de archivo idéntico (es la forma explícita de volver a aplicarlo).
-- **Recuperar:** `imports recover` pasa a `failed` (`interrupted`) un job que lleva más de 30 minutos en `processing` y cuyo tipo no tiene el lock tomado; uno que sigue confirmándose nunca se toca. Como era una transacción, no deja datos a medias.
+**Reproceso y recuperación:** contrato completo en §7.3 (F1.8).
 
 **`failure_reason`** (código estable; el texto para mostrar va en `failure_detail`):
 
@@ -538,7 +530,7 @@ Cómo se abre, se cuenta y se cierra cada código, y la pantalla Calidad: §7.1.
 | `type_not_detected`, `ambiguous_type` | Ningún tipo o más de uno supera el umbral: hay que elegir el tipo |
 | `header_mismatch` | El tipo elegido no coincide con los encabezados |
 | `missing_columns` | El adaptador no encuentra columnas requeridas (+ issue `platform.import.missing_columns`) |
-| `interrupted` | Lo marcó `imports recover` |
+| `interrupted` | Lo marcó `imports recover` o un admin desde la pantalla (§7.3) |
 | `adapter_contract_violation` | El adaptador no devolvió exactamente un resultado por cada fila escribible (`valid`, `warning`, `pending_resolution`): faltó alguna, sobró o se repitió. Rollback total; el log lleva solo tipo y contadores |
 | `unexpected_error` | Cualquier otra excepción; se loguea con `job_id`, nunca con valores |
 | otros del adaptador | Un error estructural propio del reporte (`StructuralError`), con su código |
@@ -624,7 +616,12 @@ Los códigos de Comercial llevan el prefijo `commercial.`. Ningún cierre ocurre
   - a la importación para `fix=import`;
   - al registro exacto en Maestros para `fix=masters` (F1.7, §7.2). Calidad no edita nada.
 - El detalle de una importación enlaza a sus problemas (`?job_id=`).
-- No resalta la fila del staging: se muestra «fila N» con enlace a la importación. El deep‑link o filtro por `row_id` o número de fila queda para F1.8 (D3).
+- **Deep‑link a la fila (F1.8):** un problema con `row_id` enlaza a `/comercial/datos/importaciones/{job}?fila={row_id}`.
+  - La identidad técnica es `row_id` (`GET /imports/{id}/rows?row_id=`, filtrado dentro del job), nunca el número de fila, que se repite entre hojas.
+  - La pantalla muestra «Hoja «X», fila N», resalta la fila (`aria-current`) y ofrece «Ver toda la importación».
+  - Funciona desde una URL directa y después de recargar, porque la fila vive en la URL.
+  - La URL lleva solo ids; un `row_id` de otro job devuelve vacío («Esa fila no es de esta importación.»).
+  - El viewer ve la fila sin `raw` ni `normalized`, como en el resto del staging.
 
 **Rendimiento** (copia descartable con 10.794 issues):
 - la página por defecto, 14 ms con 5 consultas;
@@ -688,6 +685,139 @@ Los demás códigos siguen como estaban: los de clientes los corrige el maestro 
 
 **Rendimiento** (copia descartable con 20.820 clientes sintéticos): primera página de clientes con código, zona y vendedor 10 ms; offset 20.000, 14 ms; búsqueda por nombre o código 16–17 ms; filtro por zona 13 ms; historia 4 ms; vendedores 10 ms. Sin índices nuevos.
 
+### 7.3 Reproceso, recuperación y estados del job (F1.8)
+
+**Tres operaciones distintas:**
+
+| Operación | Qué es | Quién | Control de duplicado |
+|---|---|---|---|
+| **Reimport** | Subir un archivo (el mismo u otro) | operator | Sí: misma identidad (§5.1) → `duplicate`, sin escribir |
+| **Replace** | Lo que hace una importación sobre datos ya cargados: ventas reemplaza días (§5.3), AXUM reemplaza no compras si un admin lo decide (§5.4), un maestro actualiza y cierra vigencias (§5.2) | según el tipo; las decisiones, admin | — |
+| **Reprocess** | Un job nuevo sobre el **mismo archivo guardado**, leído con el lector y el adaptador actuales | admin del módulo | No: es la forma explícita de volver a aplicarlo |
+
+**Reprocesar:**
+- **Se parte de un job terminado:** `completed`, `completed_with_warnings`, `failed` o `cancelled`. No se reprocesa uno `pending` ni `processing` (409 `import_job_not_final`), ni uno `duplicate`: se reprocesa el original.
+- **Un job abierto por archivo y tipo:** si ese archivo ya tiene un job `pending` o `processing` del mismo tipo, el reproceso responde 409 `import_file_in_progress`. Así dos reprocesos no se aplican dos veces.
+- **Lo que hereda y lo que guarda:**
+  - hereda las declaraciones del original (fecha de la foto, scope);
+  - guarda `reprocess_of_job_id`;
+  - audita `platform.import.reprocessed`.
+- **El job original no cambia.**
+- **Pasa por todo lo de una importación:** análisis read-only, preview, confirmación de un operator o admin, el lock del tipo, una transacción y rollback total ante fallo.
+- **No reinterpreta historia en silencio:** cada tipo aplica sus reglas, como si el archivo llegara de nuevo.
+
+| Tipo | Qué hace el reproceso | Probado en |
+|---|---|---|
+| Maestro de clientes | Misma foto → filas `unchanged`. Respeta genérico y activo, y las asignaciones no suman historia. Una foto **anterior** a la última aplicada falla con `snapshot_out_of_order` y no escribe | `test_reprocess_contract.py` |
+| Maestro de artículos | Misma foto → `unchanged`. Respeta categoría y lo demás canónico, y no suma precios | ídem |
+| Comprobantes | Cada comprobante ya cargado es fila `duplicate` (misma clave). Uno cambiado es `rejected` + `document.changed`; nunca se pisa | ídem |
+| Ventas | Reemplaza los mismos días según §5.3: las líneas anteriores pasan a `SUPERSEDED`, nunca se borran | ídem |
+| AXUM | Se superpone consigo mismo → `blocked`: un admin decide `replace` o `additional` (§5.4) | ídem |
+
+**Qué se recalcula al reprocesar:**
+- la lectura y la validación del archivo, con las reglas de hoy (un arreglo del lector o del adaptador se aplica);
+- la resolución por mappings **confirmados** de hoy (un cliente o vendedor vinculado después; un producto que el maestro conoce ahora);
+- los issues de calidad, por su ciclo de vida (§7.1).
+
+**Qué NO se recalcula:**
+- las decisiones de personas: flags de clientes, lo canónico de productos, configuración de zonas, clasificación de comprobantes y categorías de motivos;
+- las decisiones de mappings;
+- la historia: vigencias cerradas, líneas y eventos `SUPERSEDED`, y los jobs anteriores con su staging;
+- los otros tipos: reprocesar ventas no toca maestros ni AXUM;
+- nada por similitud de nombres (§6).
+
+**Idempotencia:** reprocesar dos veces el mismo archivo da el mismo estado canónico vigente.
+- **Maestros y comprobantes:** el segundo no cambia nada.
+- **Ventas y AXUM:** la vez anterior queda `SUPERSEDED`.
+
+**Recuperación ante fallo** (ningún job queda sin salida; `test_imports_recovery.py`):
+
+| Falla | Estado del job | Qué quedó escrito | Salida |
+|---|---|---|---|
+| El lector no puede leer el archivo, o falla sin control | `failed` (`unreadable_file`, `unsupported_format`…, o `unexpected_error`) | nada; el original guardado | subir otro archivo (o el mismo, si se arregló el lector, con reproceso) |
+| El adaptador falla al analizar | `failed` (`unexpected_error` o el `StructuralError` del adaptador) | nada | ídem |
+| El staging falla a la mitad | `failed` (`unexpected_error`) | nada: el staging es una transacción | ídem |
+| Falla la confirmación (excepción, `StructuralError`, contrato de outcomes inválido) | `failed` | nada canónico: una transacción con rollback total | volver a subir el archivo (no es `duplicate`: solo cuenta un job completado) o reprocesar el job fallido |
+| No se consigue el lock del tipo en 60 s | vuelve a `pending` (409 `import_in_progress`) | nada | confirmar de nuevo |
+| Falta la decisión de un admin | sigue `pending` (409 `import_decision_required`) | nada | un admin decide o alguien cancela |
+| El proceso murió con el job `processing` | `processing` | nada (la escritura era una transacción) | **«Dar por interrumpida»** en la pantalla (admin del módulo, `POST /imports/{id}/recover`) o `imports recover` (CLI) → `failed` (`interrupted`). Solo después de 30 minutos sin cambios y con el lock del tipo libre: una confirmación en curso nunca se marca |
+
+Un reintento es seguro. Lo que falló no escribió nada, el archivo idéntico solo es `duplicate` frente a un job **completado**, y el reproceso tiene un único job abierto por archivo.
+
+**Estados de `import_jobs`:**
+
+| Estado | Cómo se entra | Qué significa | Acciones | Cómo se sale | Terminal |
+|---|---|---|---|---|---|
+| `processing` | al subir (detecta y analiza), al reprocesar, al confirmar (escribe) | hay un proceso trabajando | ninguna; a los 30 min sin cambios, un admin la da por interrumpida | `pending`, `failed`, `duplicate`, `completed*` o, si el proceso murió, `failed` (`interrupted`) | no |
+| `pending` | el análisis terminó | staging listo, nada canónico | confirmar (operator), decidir (admin, si está bloqueado), cancelar (operator) | `processing` → resultado; `cancelled` | no |
+| `completed` | la confirmación escribió sin avisos | escrito | ver, reprocesar (admin) | — | sí |
+| `completed_with_warnings` | la confirmación escribió con filas rechazadas, repetidas, pendientes o con avisos | escrito; lo no escrito está en staging y en Calidad | ver, reprocesar (admin) | — | sí |
+| `failed` | cualquier falla (tabla de arriba) | nada escrito; `failure_reason` y `failure_detail` | ver, reprocesar (admin), volver a subir | — | sí |
+| `duplicate` | misma identidad que un job completado, al subir o bajo el lock al confirmar | nada escrito; `duplicate_of_job_id` | ver el original | — | sí |
+| `cancelled` | un operator descartó el análisis | nada escrito | reprocesar (admin), volver a subir | — | sí |
+
+No hay otro estado (CHECK `import_jobs.status`), y los terminales nunca cambian.
+
+### 7.4 Matriz de invariantes (F1.8)
+
+Cada invariante de Fase 1 tiene al menos un test que lo prueba contra PostgreSQL real.
+
+| Invariante | Dónde se garantiza | Tests |
+|---|---|---|
+| El mismo archivo dos veces no duplica | identidad del import (§5.1), también bajo el lock al confirmar | `test_imports_pipeline.py::test_same_file_twice_is_a_duplicate_and_counts_do_not_change`, `::test_two_pending_jobs_of_the_same_file_confirm_once`; `test_import_sales.py`, `test_import_no_purchase.py`, `test_import_identity.py` |
+| El mismo contenido con otra identidad sigue las reglas del tipo | maestros por fecha de foto, ventas por scope, el resto por sha256 (§5.1–5.2) | `test_import_identity.py` (7 casos); `test_imports_pipeline.py::test_same_content_reuploaded_after_a_change_is_idempotent_per_row` |
+| Ventas: reemplazo por período y scope | §5.3 | `test_import_sales.py` (reemplazo total, parcial, día no cubierto, scope filtrado, decisión de admin) |
+| AXUM: toda superposición la decide un admin | §5.4 | `test_import_no_purchase.py::test_any_overlap_waits_for_an_admin`, `::test_an_admin_replaces…`, `::test_an_admin_loads_an_overlapping_file_as_additional` |
+| Una foto de maestro no reescribe historia anterior | `snapshot_out_of_order`; vigencias que se cierran, nunca se editan | `test_import_customers.py::test_an_older_snapshot_is_refused`, `::test_zone_and_seller_changes_close_and_open_history`; `test_import_products.py::test_an_older_snapshot_is_refused`; `test_reprocess_contract.py` |
+| Mappings exactos, sin fuzzy | clave `(tipo, sistema, namespace, código)`; el nombre nunca resuelve | `test_customers_and_mappings.py::test_master_refresh_never_touches_decided_flags_and_names_never_match_fuzzily`; `test_mapping_review.py::test_a_different_code_is_not_adopted_even_with_the_same_name`, `::test_another_source_or_namespace…` |
+| Los huérfanos se adoptan bien | solo por identidad exacta, al crearse el mapping (§6.4) | `test_mapping_review.py::test_a_sale_before_its_master_is_adopted…`, `::test_a_document_before_its_master…`, `::test_a_pending_mapping_adopts_the_mapping_id_but_no_customer`, `::test_a_superseded_orphan_is_adopted_like_a_current_one` |
+| Calidad no revive filas cerradas | un issue cerrado nunca se reabre; la condición abre uno nuevo (§7.1) | `test_quality_lifecycle.py::test_a_closed_issue_is_never_reopened_the_condition_opens_a_new_one` |
+| Las importaciones no pisan decisiones manuales de mappings | `observe` solo refresca etiqueta y último job | **`test_import_invariants.py`** (nuevo en F1.8: confirmado, reasignado, excluido y rechazado sobreviven a una importación posterior y sus hechos nuevos siguen la decisión) |
+| Productos fuente no pisan lo canónico | el adaptador escribe solo campos `source_*` | `test_import_products.py::test_a_reimport_refreshes_only_source_fields_and_never_canonical_decisions`; `test_catalog.py::test_reimport_updates_source_only_and_never_canonical` |
+| Clientes fuente no pisan flags manuales | genérico y activo son de DistriCom | `test_customers_and_mappings.py::test_master_refresh_never_touches_decided_flags…`; `test_reprocess_contract.py::test_a_customer_master_reprocessed…` |
+| Asignaciones y precios conservan historia | vigencias `valid_from`/`valid_to`, sin borrado | `test_import_customers.py::test_zone_and_seller_changes_close_and_open_history`, `::test_two_snapshots_of_the_same_day_void_the_first_change`; `test_catalog.py::test_price_history`; `test_import_products.py::test_prices_feed_the_confirmed_list_and_keep_their_history` |
+
+### 7.5 Concurrencia de las pantallas de Fase 1 (F1.8)
+
+Nada se pisa en silencio ni se aplica dos veces. Cada operación usa uno o más de estos mecanismos:
+
+| Operación | Lock | Chequeo de versión | 409 | Idempotencia | Test de carrera |
+|---|---|---|---|---|---|
+| Confirmar una importación | claim `FOR UPDATE` del job (`pending` → `processing`) y lock consultivo por tipo (§5.5) | estado del job | `import_job_not_pending`, `import_in_progress` | archivo idéntico → `duplicate` bajo el lock | `test_imports_pipeline.py::test_confirmations_of_one_type_are_serialized`, `::test_two_pending_jobs_of_the_same_file_confirm_once` |
+| Decidir una superposición (AXUM, ventas bloqueadas) | el mismo claim: la decisión viaja con la confirmación | estado del job | `import_job_not_pending` | una sola decisión aplicada | `test_concurrency.py::test_two_admins_deciding_the_same_axum_overlap_apply_it_once` |
+| Reprocesar | — | un job abierto por archivo y tipo | `import_file_in_progress`, `import_job_not_final` | — | `test_imports_recovery.py` |
+| Dar por interrumpida | `FOR UPDATE` del job + `pg_try_advisory_xact_lock` del tipo | 30 min sin cambios | `import_job_not_interrupted`, `import_in_progress` | sobre un job ya `failed` no hace nada | `test_imports_recovery.py` |
+| Decidir un mapping (confirmar, reasignar, excluir, rechazar, lote) | `FOR UPDATE` del mapping | `expected_status` | `mapping_changed` con el estado actual | volver a decidir lo mismo no re-resuelve hechos | `test_mapping_review.py::test_a_decision_holds_the_row_and_a_stale_one_is_refused`; `test_mapping_review_api.py::test_a_decision_taken_in_another_tab_is_never_overwritten` |
+| Cerrar un issue de Calidad | `FOR UPDATE` del issue | debe seguir `open` | `issue_not_open` con el estado actual | un solo evento de auditoría | `test_concurrency.py::test_two_people_closing_the_same_quality_issue_close_it_once` |
+| Editar Maestros (zonas, reglas, listas, categorías, tipos de comprobante, motivos, productos, familias) | `FOR UPDATE` de la fila | `expected_updated_at` (la versión que leyó la pantalla) | `changed_meanwhile` | un solo cambio auditado | `test_concurrency.py::test_two_admins_saving_the_same_master_version_never_overwrite_each_other` |
+| Flags de clientes | `FOR UPDATE` del cliente | `expected_updated_at` | `changed_meanwhile` | — | `test_concurrency.py::test_two_admins_flagging_the_same_customer_never_overwrite_each_other` |
+| Altas en Maestros | índice único | — | `*_taken` | — | `test_masters_screen_api.py` |
+
+### 7.6 Demo reproducible (F1.8)
+
+`uv run python -m app.cli commercial demo --email ADMIN [--seed 1] [--customers 300] [--products 80]` carga un mes
+sintético (octubre de 2026) **por el pipeline real**: escribe XLSX con la estructura de los exports (§3.2–§3.6) y
+cada uno pasa por subir → analizar → confirmar como cualquier importación. Las decisiones posteriores usan los mismos
+servicios que las pantallas. No inserta hechos finales a mano.
+
+- **Orden:** `seed-config` → clientes y artículos (foto del 30/09) → ventas FULL del mes → comprobantes → AXUM →
+  decisiones → clientes y artículos (foto del 15/10, con cambios de zona y vendedor, precios nuevos, dos clientes que
+  ya compraban y un producto que ya se vendía, y un cliente que sale del maestro).
+- **Decisiones:** cinco preventistas (empleados con la función) vinculados a sus códigos de STORE SYS y AXUM; la
+  boca de expendio excluida como pseudo‑vendedor; los productos clasificados en Maestros (los del rubro VARIOS
+  quedan sin categoría); el consumidor final marcado genérico; un issue ignorado con nota.
+- **Lo que queda en Calidad, a propósito:** zona sin configurar (MISA), vendedor y preventista sin vincular, lista de
+  precios desconocida, tipo de comprobante sin clasificar, motivo nuevo sin categoría, código de cliente sin maestro,
+  códigos AXUM sin vincular, cliente sin zona ni vendedor, cliente que salió del maestro; y cerrados: los de
+  vendedores vinculados, los huérfanos adoptados, el producto que llegó al maestro.
+- **Reproducible:** todo sale de `random.Random(seed)` sobre fechas fijas. Imprime la huella del resultado canónico
+  (SHA‑256 sin ids ni instantes) y sus conteos; misma semilla y escala ⇒ misma huella (`test_demo.py` vacía la base y
+  la vuelve a generar).
+- **Seguro:** se niega en `APP_ENV=production` y sobre una base que ya tiene importaciones. Ningún valor sale de un
+  archivo real (nombres inventados con el código, CUIT vacío, «CALLE DEMO N»).
+- Con la escala por defecto y `--seed 42` deja 302 clientes, 81 productos, 5.950 líneas de venta, 2.382 comprobantes
+  y 1.803 no compras (huella `b62dd46f…`, igual en dos bases nuevas): alcanza para diseñar la Fase 2.
+
 ## 8. Permisos (D‑I)
 
 | Acción | Rol en `commercial` |
@@ -705,13 +835,14 @@ El admin de plataforma es admin del módulo (ARCHITECTURE §8). Cada tipo toma l
 | `GET /types` | `viewer` | Tipos visibles, con `can_import` |
 | `POST /` (multipart `file`, `import_type`, `snapshot_date`, `scope`, `scope_note` opcionales) | `operator` | Sube, detecta y analiza; 201 con el job (`pending`, `failed` o `duplicate`). Lo declarado queda en `metadata.declared` y lo hereda un reproceso |
 | `GET /` (`status`, `import_type`, `module`, `limit`, `offset`) | `viewer` | Jobs visibles; `module` deja solo los tipos de ese módulo y los archivos sin tipo reconocido (F1.3b) |
-| `GET /{id}`, `GET /{id}/rows` (`status`, `code`), `GET /{id}/issues` | `viewer` | Detalle con preview y contadores, filas del staging (`code`: solo las que tienen ese mensaje), issues ; en las filas, un `viewer` recibe solo número, estado, resultado, clave, entidad y mensajes: `raw` y `normalized` (celdas del archivo, que pueden traer nombres, CUIT, teléfonos y direcciones) solo para `operator` o `admin`, con otro schema (`ImportRowDetailOut`), no con nulos |
+| `GET /{id}`, `GET /{id}/rows` (`status`, `code`, `row_id`), `GET /{id}/issues` | `viewer` | Detalle con preview y contadores, filas del staging (`code`: solo las que tienen ese mensaje), issues ; en las filas, un `viewer` recibe solo número, estado, resultado, clave, entidad y mensajes: `raw` y `normalized` (celdas del archivo, que pueden traer nombres, CUIT, teléfonos y direcciones) solo para `operator` o `admin`, con otro schema (`ImportRowDetailOut`), no con nulos |
 | `GET /{id}/messages` | `viewer` | Mensajes del análisis agrupados por código, severidad y columna, con la cantidad de filas (F1.3b). Solo textos del adaptador, nunca valores de las filas |
 | `POST /{id}/confirm`, `POST /{id}/cancel` | `operator` | Confirma o descarta un job `pending` (409 `import_job_not_pending` si no lo está). 409 `import_decision_required` si el adaptador no puede probar qué reemplaza |
 | `POST /{id}/confirm` con `{decision, reason}` | `admin` | Responde una confirmación bloqueada (§5.3); `can_decide` en el detalle |
 | `POST /{id}/reprocess` | `admin` | Job nuevo sobre el mismo archivo |
+| `POST /{id}/recover` | `admin` del módulo (o de plataforma, sin tipo) | Da por interrumpido un job `processing` sin cambios hace 30 min y con el lock del tipo libre (§7.3); `can_recover` en el detalle |
 
-Errores: 413 `request_too_large` (supera `UPLOAD_MAX_SIZE_MB`), 422 `invalid_extension`, `invalid_scope`, `snapshot_in_future`, `decision_reason_required`, 409 `import_in_progress`, `import_decision_required`, `import_decision_not_needed`.
+Errores: 413 `request_too_large` (supera `UPLOAD_MAX_SIZE_MB`), 422 `invalid_extension`, `invalid_scope`, `snapshot_in_future`, `decision_reason_required`, 409 `import_in_progress`, `import_decision_required`, `import_decision_not_needed`, `import_job_not_final`, `import_file_in_progress`, `import_job_not_interrupted`.
 
 **Pantalla Importaciones (F1.3b)**, `/comercial/datos/importaciones`:
 - Subir: archivo, tipo (o detección automática), día de la foto (maestros) y alcance (ventas: completo o filtrado con la descripción de los filtros). Un alcance sin declarar se trata como filtrado: nunca reemplaza solo.
@@ -720,6 +851,21 @@ Errores: 413 `request_too_large` (supera `UPLOAD_MAX_SIZE_MB`), 422 `invalid_ext
 - Historial: fecha, archivo, reporte, usuario, estado, filas y resultado, con acceso al detalle.
 
 **Rendimiento medido con el export real de ventas de octubre (7414 líneas, local, a través del proxy de Next.js):** subir y analizar 2,9 s; confirmar 4,7 s. Antes de F1.3b la confirmación tardaba 206 s porque la plataforma escribía el resultado de cada fila con su propio `UPDATE` ORM, cuadrático en las filas; ahora es un `UPDATE` masivo por clave primaria. Un test de 7500 líneas por la API cuida que no vuelva.
+
+**Rendimiento de Fase 1, medido en F1.8** (HTTP local en proceso; los tiempos varían ±20 % entre corridas):
+
+| Operación | Datos reales | Sintético grande (`commercial demo`, 5.000 clientes) |
+|---|---|---|
+| Clientes: subir+analizar / confirmar | 0,3 s / 8,5 s (820; antes 11,0 s) | confirmar 62,8 s (5.001 filas, primera foto); segunda foto 34,9 s |
+| Artículos | 0,1 s / 1,5 s (281) | 2,0 s (401) |
+| Ventas | 2,6 s / 4,2 s (7.414) | 66,8 s (97.999 líneas) |
+| Comprobantes | 0,1 s / 0,5 s (182) | 99,9 s (39.054; 15.916 en 37,4 → 33,0 s tras F1.8) |
+| AXUM | 0,9 s / 1,1 s (2.767 filas, 1.271 no compras) | 41,0 s (64.170 filas) |
+| Lecturas de pantalla | 8–48 ms | 8–60 ms; mensajes de una importación de 98.000 filas 317 ms |
+
+- **Qué se cambió por evidencia** (perfil y conteo de sentencias, misma base y mismo archivo): el maestro de clientes ejecutaba ~26 sentencias por fila. Los sistemas fuente se leen una vez por sesión, el upsert de un mapping devuelve la fila completa (sin SELECT extra), un mapping recién creado no re‑resuelve hechos que no adoptó y los issues de cliente abiertos se leen una vez por importación: primera foto de 11,7 s y 21.179 sentencias a 7,9 s y 12.467; foto siguiente de 8,3 s y 15.895 a 5,7 s y 8.823. Los comprobantes leen cada tipo una vez por importación: 63.729 → 47.816 sentencias.
+- **Lo que queda, explicado:** el costo es lineal y por fila (cada cliente resuelve su mapping, su zona y su vendedor con historia; cada comprobante verifica su clave). No hay consultas cuadráticas. Con los volúmenes reales (un maestro por mes, un mes de ventas) todo confirma en segundos; un volumen 10 veces mayor sigue siendo un pedido síncrono de uno o dos minutos. Si llegara a hacer falta, el siguiente paso es resolver por lote dentro del adaptador, no una cola.
+- Ninguna lectura de pantalla necesitó índice nuevo. Sin migración.
 
 ## 9. Seguridad y privacidad
 
@@ -730,6 +876,19 @@ Errores: 413 `request_too_large` (supera `UPLOAD_MAX_SIZE_MB`), 422 `invalid_ext
   - En disco va con UUID bajo `UPLOAD_DIR`, nunca dentro del contenedor ni del webroot.
 - XLSX sin fórmulas evaluadas ni macros; protección contra XML malicioso y contra descompresión excesiva.
 - **PII** (nombre, dirección, teléfono, CUIT): nunca en logs ni en `audit_events`. Los logs del import llevan `job_id`, contadores y códigos de error.
+- **Fallas:** el job guarda un código (`failure_reason`) y un texto fijo; la excepción de un lector o adaptador nunca llega al job, a la auditoría ni al log, que registra solo su tipo (`test_imports_recovery.py::test_a_failure_never_carries_the_rows_content…`).
+
+**Auditoría de privacidad de Fase 1 (F1.8):**
+
+| Pantalla | `viewer` | `operator` / `admin` | URL | Logs y auditoría | Tests |
+|---|---|---|---|---|---|
+| Importaciones | jobs, contadores, mensajes y filas sin `raw` ni `normalized` | además `raw` y `normalized` de las filas (`ImportRowDetailOut`) | solo ids (`/importaciones/{id}?fila={row_id}`) | ids, contadores y códigos; nunca celdas | `test_import_rows_privacy.py` (4), `test_imports_api.py::test_a_quality_issue_opens_its_exact_row`, `test_imports_recovery.py` |
+| Mapeos | código, etiqueta, estado y la persona o cliente vinculado; nunca CUIT, dirección ni teléfono | lo mismo, y decide | solo ids | ids y estados; nunca etiquetas externas ni nombres | `test_mapping_review_api.py::test_a_viewer_sees_names_and_statuses_but_no_contact_data`, `test_customers_and_mappings.py::test_every_decision_is_audited_without_external_labels`, `test_mapping_review.py::test_the_re_resolution_audit_carries_ids_and_counts_only` |
+| Calidad | problema, origen (job y fila), sujeto por nombre; detalles filtrados | lo mismo, y cierra; la nota queda solo en el issue | solo ids (`?job_id=`) | ids y código; la nota nunca va a la auditoría | `test_quality_api.py::test_detail_has_safe_links_and_no_pii`, `::test_details_never_leave_as_stored`, `::test_logs_carry_no_pii` |
+| Maestros | código, nombre, zona, vendedor; nunca CUIT, dirección ni teléfono (D2 de F1.7) | además los datos de contacto | solo ids (`?tipo=`, `?motivo=`) | sin datos de contacto; motivos en la auditoría | `test_masters_api.py::test_viewer_never_receives_tax_id_address_or_phone`, `::test_operator_and_admin_receive_contact_data`, `::test_contact_data_stays_out_of_logs_and_audit` |
+
+Las búsquedas por nombre o código viajan en la query string de la API, que nunca llega al access log (`test_safe_logs.py::test_the_query_string_never_reaches_the_access_log`); las URLs de las pantallas llevan solo ids.
+
 - Los archivos reales nunca se commitean. Los fixtures de tests son **sintéticos** con la misma estructura: encabezados, tipos, BIFF7, cp1252, placeholders de CUIT, filas repetidas, tipos de comprobante.
 
 ## 10. Lo que Fase 1 no hace

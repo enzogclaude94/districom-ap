@@ -88,6 +88,30 @@ def test_upload_preview_rows_issues_and_confirm(operator: TestClient, db: Sessio
     assert [i["id"] for i in listed["items"]] == [again["id"]]
 
 
+def test_a_quality_issue_opens_its_exact_row(operator: TestClient, sign_in, grant) -> None:  # type: ignore[no-untyped-def]
+    """F1.8: Calidad links to `?fila={row_id}`; the rows endpoint finds that row by its identity, only in its job."""
+    job = post_file(operator, REPORT).json()
+    operator.post(f"/api/v1/imports/{job['id']}/confirm")
+    [issue] = operator.get(f"/api/v1/imports/{job['id']}/issues").json()
+    row_id = issue["row_id"]
+    assert row_id is not None
+
+    found = operator.get(f"/api/v1/imports/{job['id']}/rows", params={"row_id": row_id}).json()
+    assert found["total"] == 1
+    assert (found["items"][0]["id"], found["items"][0]["status"]) == (row_id, "rejected")
+
+    other = post_file(operator, REPORT, "otro.xls", import_type=OTHER_TYPE_KEY).json()
+    assert operator.get(f"/api/v1/imports/{other['id']}/rows", params={"row_id": row_id}).json()["total"] == 0
+    assert operator.get(f"/api/v1/imports/{job['id']}/rows", params={"row_id": 0}).status_code == 422
+
+    viewer = sign_in("viewer")
+    grant("viewer", "commercial", "viewer")
+    [row] = viewer.get(f"/api/v1/imports/{job['id']}/rows", params={"row_id": row_id}).json()["items"]
+    assert row["id"] == row_id
+    assert "raw" not in row
+    assert "normalized" not in row
+
+
 def test_cancel_and_reprocess_permissions(operator: TestClient, sign_in) -> None:  # type: ignore[no-untyped-def]
     client = operator
     job = post_file(client, REPORT).json()

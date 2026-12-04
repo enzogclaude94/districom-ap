@@ -62,7 +62,9 @@ export function fixLink(issue: Pick<Issue, "fix" | "mapping_id" | "source" | "fi
       ? { href: mappingHref(issue.mapping_id), label: "Corregir en Mapeos" }
       : { href: "/comercial/datos/mapeos", label: "Ir a Mapeos" };
   if (issue.fix === "import" && issue.source.job_id !== null)
-    return { href: importHref(issue.source.job_id), label: "Ver la importación" };
+    return issue.source.row_id
+      ? { href: importHref(issue.source.job_id, issue.source.row_id), label: "Ver la fila en la importación" }
+      : { href: importHref(issue.source.job_id), label: "Ver la importación" };
   // Calidad diagnoses, Maestros corrects (F1.7): only a relative path of the app, never a URL from data.
   if (issue.fix === "masters" && issue.fix_href?.startsWith("/comercial/datos/maestros"))
     return { href: issue.fix_href, label: "Corregir en Maestros" };
