@@ -20,6 +20,7 @@ invalid line, an open or overdue window still say no. Without a context the chec
 from dataclasses import dataclass
 from datetime import datetime
 
+from districom_ops import pg_maintenance, wal_phase
 from districom_ops.maintenance import MaintenanceWindow, WindowState
 from districom_ops.oplock import LockContext, LockContextError
 from districom_ops.oplog import Kind
@@ -100,4 +101,8 @@ def start_blockers(
     journal_reason = write_block.journal_blocker(window.path.parent, candidate_ok)
     if journal_reason:
         reasons.append(journal_reason)
+    # W2-C10: a C10 verifying repo2 without the operations lock, and an autovacuum suspension not shown restored.
+    for extra in (wal_phase.refusal(window.path.parent, "the start"), pg_maintenance.blocker(window.path.parent)):
+        if extra:
+            reasons.append(extra)
     return tuple(reasons)

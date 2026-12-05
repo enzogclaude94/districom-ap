@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Protocol
 
 from districom_ops import ntfs
-from districom_ops.ntfs import FULL, MODIFY, READ, READ_EXECUTE, TRAVERSE, WRITE_BITS, Ace, Dacl
+from districom_ops.ntfs import FULL, MODIFY, READ, READ_DELETE, READ_EXECUTE, TRAVERSE, WRITE_BITS, Ace, Dacl
 from districom_ops.winservice import service_sid
 
 ADMINISTRATORS = "S-1-5-32-544"
@@ -169,6 +169,16 @@ def policy(
         Rule(root / "state", ((sid["stack"], MODIFY),)),
         Rule(root / "state" / "caddy", ((sid["caddy"], MODIFY),), protected=True),
         Rule(root / "state" / "frontend-cache", ((sid["frontend"], MODIFY),), protected=True),
+        # W2-C10: the diagnostics of the WAL at shutdown hold WAL (data): administrators only, nobody inherits it.
+        Rule(root / "state" / "wal-shutdown", protected=True, required=False),
+        # W2-C10: C10's maintenance settings (autovacuum off for one run). PostgreSQL reads them; the stack, which
+        # starts PostgreSQL, may only read and delete (it removes a file left behind before a start), never write.
+        Rule(
+            root / "state" / "pg-maintenance",
+            ((sid["postgresql"], READ), (sid["stack"], READ_DELETE)),
+            protected=True,
+            required=False,
+        ),
     ]
     if backup_marker is not None:
         rules.append(Rule(backup_marker, ((sid["stack"], READ),), protected=True))

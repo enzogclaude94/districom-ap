@@ -63,7 +63,9 @@ from districom_ops import (
     integrity,
     ntfs,
     permissions,
+    pg_maintenance,
     tasklock,
+    wal_phase,
     winservice,
     write_block,
 )
@@ -610,7 +612,12 @@ def check_disk(install: Install) -> backup_disk.DiskCheck:
 
 
 def _start(install: Install, name: str) -> None:
+    state_dir = install.layout.state
     if name == PG:
+        refused = wal_phase.refusal(state_dir, "the start of PostgreSQL")  # W2-C10: it stays stopped during repo2
+        if refused:
+            log.error("postgresql_start_refused", extra={"reason": "c10_network_phase"})
+            raise ServicesError(refused)
         disk = check_disk(install)
         if not disk.ok:
             log.error("postgresql_start_refused", extra={"reason": disk.code, "detail": disk.detail})
@@ -620,6 +627,12 @@ def _start(install: Install, name: str) -> None:
         raise ServicesError(f"{name} is not installed")
     started = time.monotonic()
     if current.state is not State.RUNNING:
+        if name == PG:
+            try:
+                pg_maintenance.before_start(state_dir)  # W2-C10: never start with autovacuum suspended
+            except pg_maintenance.SuspensionError as exc:
+                log.critical("postgresql_start_refused", extra={"reason": "autovacuum_file", "detail": str(exc)})
+                raise ServicesError(f"PostgreSQL not started: {exc}") from exc
         log.info("service_starting", extra={"service": name})
         winservice.start(name)
         winservice.wait_for(name, {State.RUNNING, State.STOPPED}, START_SECONDS)
@@ -632,6 +645,28 @@ def _start(install: Install, name: str) -> None:
             raise ServicesError(f"{name} did not become ready in {START_SECONDS} s")
         time.sleep(1)
     log.info("service_ready", extra={"service": name, "seconds": round(time.monotonic() - started, 1)})
+    if name == PG:
+        _autovacuum_after_start(install)
+
+
+def _autovacuum_after_start(install: Install) -> None:
+    """W2-C10: with a suspension journal, the effective value after the start must be the original one (read by the
+    operations role, no superuser). If not, the journal stays and keeps the application blocked (an administrator's
+    resume restores it with a reload); PostgreSQL is not stopped for it."""
+    state_dir = install.layout.state
+    if pg_maintenance.read_journal(state_dir) is None:
+        return
+    ops_user, ops_password, ops_db = install.ops_database
+
+    def show() -> str:
+        rows = database.query(install, "SHOW autovacuum;", role=ops_user, password=ops_password, dbname=ops_db)
+        return rows[0] if rows else ""
+
+    try:
+        pg_maintenance.verify_after_start(state_dir, show)
+    except Exception as exc:  # the journal stays: the application stays blocked; PostgreSQL keeps running
+        reason = str(exc) if isinstance(exc, pg_maintenance.SuspensionError) else type(exc).__name__
+        log.critical("autovacuum_not_restored", extra={"reason": reason})
 
 
 def start_chain(install: Install, until: str = CADDY) -> None:

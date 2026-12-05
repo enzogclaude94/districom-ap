@@ -35,12 +35,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-from districom_ops import acl
+from districom_ops import acl, pg_maintenance
 from districom_ops.install import Install
 
 PG_SERVICE = "DistriComPostgreSQL"
 CONF = "districom.conf"
 ARCHIVE_CONF = "districom-archive.conf"
+# W2-C10: inert while the file does not exist; C10 writes it (autovacuum off) and removes it (pg_maintenance).
+MAINTENANCE_COMMENT = "# W2-C10: C10's temporary maintenance settings; nothing while the file does not exist."
 BACKUP_ROLE = "districom_backup"
 IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 log = logging.getLogger("districom_ops")
@@ -75,6 +77,8 @@ def settings(install: Install) -> str:
             "log_parameter_max_length_on_error = 0",
             "# W2-C6: archive_mode, archive_command and restore_command, written by tasks install.",
             f"include_if_exists = '{ARCHIVE_CONF}'",
+            MAINTENANCE_COMMENT,
+            pg_maintenance.include_line(install.layout.state),
             "",
         ]
     )
@@ -138,6 +142,23 @@ def init_sql(install: Install, backup_password: str) -> str:
         f'\\connect "{database}"\n'
         f'ALTER SCHEMA public OWNER TO "{user}";\n'
     )
+
+
+def has_maintenance_include(install: Install) -> bool:
+    try:
+        text = (install.pg_data / CONF).read_text("utf-8")
+    except OSError:
+        return False
+    return pg_maintenance.include_line(install.layout.state) in text.splitlines()
+
+
+def ensure_maintenance_include(install: Install) -> bool:
+    """A cluster created before W2-C10 gets the inert include at the end of ``districom.conf``. True if added."""
+    if has_maintenance_include(install):
+        return False
+    with (install.pg_data / CONF).open("a", encoding="utf-8") as handle:
+        handle.write(f"\n{MAINTENANCE_COMMENT}\n{pg_maintenance.include_line(install.layout.state)}\n")
+    return True
 
 
 def superuser_password(install: Install) -> str:

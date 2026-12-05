@@ -155,6 +155,27 @@ def test_each_account_gets_only_what_it_needs(tmp_path: Path) -> None:
         assert granted & ntfs.WRITE_BITS == 0
 
 
+def test_c10_maintenance_folder_postgresql_reads_the_stack_reads_and_deletes_nobody_inherits(tmp_path: Path) -> None:
+    """W2-C10 (absolute include accepted by Enzo on 2026-12-04): ``state\\pg-maintenance`` holds the file that
+    suspends autovacuum. PostgreSQL only reads it; the stack reads and deletes (a file left behind, before a
+    start) and never writes; the folder is protected, so nothing of ``state`` or ``C:\\`` reaches it."""
+    pol, fake, root = build(tmp_path)
+    folder = root / "state" / "pg-maintenance"
+    folder.mkdir()
+    (folder / "districom-maintenance.conf").write_text("autovacuum = off\n")
+    permissions.apply(pol, fake)
+    assert permissions.verify(pol, fake) == []
+    base = {ADMINISTRATORS: FULL, SYSTEM: FULL}
+    wanted = {**base, SID["postgresql"]: READ, SID["stack"]: ntfs.READ_DELETE}
+    assert who(fake, folder) == wanted
+    assert who(fake, folder / "districom-maintenance.conf") == wanted  # what the file inherits
+    assert fake.read(folder).protected
+    no_write = 0x2 | 0x4 | 0x10 | 0x100 | 0x40000 | 0x80000  # data, append, EA, attributes, WRITE_DAC, WRITE_OWNER
+    assert ntfs.READ_DELETE & no_write == 0
+    assert ntfs.READ_DELETE & 0x10000  # DELETE: the leftover file can be removed
+    assert READ & ntfs.WRITE_BITS == 0
+
+
 def test_services_may_traverse_the_folders_above_their_grants_and_nothing_more(tmp_path: Path) -> None:
     """Node.js reads the attributes of every folder of a path and the stack checks the volume of the PostgreSQL
     data: without traverse they stop (EPERM on ``releases``). Traverse is the folder's own, never inherited."""
