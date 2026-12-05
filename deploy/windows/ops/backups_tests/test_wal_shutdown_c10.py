@@ -19,6 +19,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -304,26 +305,69 @@ def test_a_read_after_the_cut_writes_fpi_for_hint_and_fails() -> None:
 # --- C10-4: not a clean shutdown -------------------------------------------------------------------------------
 
 
-def postgres_children(pid: int) -> list[int]:
-    found = powershell(
-        f"Get-CimInstance Win32_Process -Filter \"ParentProcessId={pid} AND Name='postgres.exe'\""
-        " | ForEach-Object { $_.ProcessId }"
-    )
-    return [int(line) for line in found.split()]
+EVIDENCE = Path(os.environ.get("DISTRICOM_C6_RESULTS", "test-results")) / "c10-kill-evidence.jsonl"
+PROCESSES = (
+    "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process"
+    " -Filter \"Name='postgres.exe' OR Name='pg_ctl.exe'\" | ForEach-Object {"
+    " [ordered]@{pid=$_.ProcessId; parent=$_.ParentProcessId; name=$_.Name;"
+    " created=$_.CreationDate.ToUniversalTime().ToString('o')} })"
+)
+
+
+def postgres_processes() -> list[dict[str, Any]]:
+    found = json.loads(powershell(PROCESSES) or "[]")
+    return found if isinstance(found, list) else [found]
+
+
+def service_record() -> dict[str, str]:
+    """What the Service Control Manager says of PostgreSQL's service: state, PID and both exit codes."""
+    out = subprocess.run(["sc.exe", "queryex", database.PG_SERVICE],  # noqa: S607
+                         capture_output=True, text=True, check=False).stdout  # fmt: skip
+    keys = ("STATE", "WIN32_EXIT_CODE", "SERVICE_EXIT_CODE", "PID")
+    return {k: line.split(":", 1)[1].strip() for line in out.splitlines() for k in keys if line.strip().startswith(k)}
+
+
+def kill_evidence(event: str, **detail: Any) -> None:
+    """Diagnostics of the C10-4 incident (Enzo, 2026-12-05): observation only, the kill is the original one."""
+    EVIDENCE.parent.mkdir(parents=True, exist_ok=True)
+    record = {"at": datetime.now(UTC).isoformat(timespec="milliseconds"), "event": event, **detail}
+    with EVIDENCE.open("a", encoding="utf-8") as out:
+        out.write(json.dumps(record) + "\n")
+
+
+KILLED_IN_THIS_TEST: list[int] = []
+
+
+@pytest.fixture(autouse=True)
+def after_a_kill(request: pytest.FixtureRequest) -> Iterator[None]:
+    """After a test that killed PostgreSQL, what was left: the processes and the service, passed or failed."""
+    KILLED_IN_THIS_TEST.clear()
+    yield
+    if KILLED_IN_THIS_TEST:
+        kill_evidence("after_test", test=request.node.name, killed=list(KILLED_IN_THIS_TEST),
+                      service=service_record(), processes=postgres_processes())  # fmt: skip
 
 
 def kill_postgresql() -> None:
-    pid = int((install().pg_data / "postmaster.pid").read_text("utf-8").splitlines()[0])
-    # Test robustness only: a backend that outlives its postmaster keeps the shared memory and the next start
-    # refuses ("pre-existing shared memory block"), so every child is killed and confirmed gone.
-    children = postgres_children(pid)
-    subprocess.run(["taskkill.exe", "/T", "/F", "/PID", str(pid)], capture_output=True, check=False)  # noqa: S607
-    for child in children:
-        subprocess.run(["taskkill.exe", "/F", "/PID", str(child)], capture_output=True, check=False)  # noqa: S607
-    wait_until(lambda: not any(alive(p) for p in [pid, *children]), 60, "a PostgreSQL process outlived the kill")
+    lines = (install().pg_data / "postmaster.pid").read_text("utf-8").splitlines()
+    pid = int(lines[0])
+    KILLED_IN_THIS_TEST.append(pid)
+    before = postgres_processes()
+    pid_file = {"pid": lines[0], "start": lines[2:3], "port": lines[3:4]}
+    postmaster = [p for p in before if p["pid"] == pid]
+    kill_evidence("before_kill", pid_file=pid_file, postmaster=postmaster, processes=before, service=service_record())
+    command = ["taskkill.exe", "/T", "/F", "/PID", str(pid)]
+    killed = subprocess.run(command, capture_output=True, text=True, check=False)
+    out, err = killed.stdout.strip(), killed.stderr.strip()
+    kill_evidence("taskkill", returncode=killed.returncode, stdout=out, stderr=err, processes=postgres_processes())
     wait_until(lambda: not database.ready(install()), 60, "PostgreSQL still answers after being killed")
     # The service notices that its server died and stops: only then can it be started again.
     winservice.wait_for(database.PG_SERVICE, {winservice.State.STOPPED}, 120)
+    # Survivors of the killed instance when the service says STOPPED: the moment the next start happens.
+    after = postgres_processes()
+    old = {(p["pid"], p["created"]) for p in before}
+    kill_evidence("service_stopped", service=service_record(), processes=after,
+                  survivors=[p for p in after if (p["pid"], p["created"]) in old])  # fmt: skip
 
 
 @pytest.mark.criterion("C10-4")

@@ -613,6 +613,23 @@ jobs:
               Get-Content "test-results\$report"
             }
           }
+      # C10-4 incident (Enzo, 2026-12-05): evidence of every kill, passed or failed, with PostgreSQL's own words.
+      # A postmaster that exits before its logging collector writes to the Application event log (service mode).
+      - name: C10-4 evidence (kills, processes, service and event logs)
+        if: always()
+        working-directory: deploy/windows/ops
+        run: |
+          if (Test-Path test-results\c10-kill-evidence.jsonl) { Get-Content test-results\c10-kill-evidence.jsonl }
+          Get-CimInstance Win32_Process -Filter "Name='postgres.exe' OR Name='pg_ctl.exe'" |
+            Format-Table -AutoSize ProcessId, ParentProcessId, Name, CreationDate
+          sc.exe queryex DistriComPostgreSQL
+          $since = (Get-Date).AddHours(-3)
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $since } -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProviderName -like 'PostgreSQL*' } | Sort-Object TimeCreated |
+            ForEach-Object { "$($_.TimeCreated.ToUniversalTime().ToString('o')) [$($_.LevelDisplayName)] $($_.Message)" }
+          Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = $since } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -like '*PostgreSQL*' } | Sort-Object TimeCreated |
+            ForEach-Object { "$($_.TimeCreated.ToUniversalTime().ToString('o')) [$($_.Id)] $($_.Message)" }
       - name: Diagnostics (logs and task records without secrets)
         if: failure()
         run: |
