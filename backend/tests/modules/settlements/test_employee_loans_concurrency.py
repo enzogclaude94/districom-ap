@@ -7,7 +7,7 @@ Lock order of a loan: the employee row (FOR SHARE), the internal account, the ca
 (R8-2's order). Deferring and reversing take the loan row first (FOR UPDATE)."""
 
 from collections.abc import Callable
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -38,17 +38,17 @@ from tests.modules.settlements.test_employee_movements_concurrency import (
 
 __all__ = ["new_session", "world"]
 
-LATER = date(2027, 6, 30)
-
 
 def _loan_cmd(world: dict[str, Any], principal: str, box: str = "main_cash", **fields: Any) -> loans.Command:
+    """A loan given today whose first installment is due that same day: the earliest `due_before_loan` allows."""
+    on = today()
     return loans.command(
         fields.pop("employee_id", world["ana"]),
-        today(),
+        on,
         Decimal(principal),
         world[box],
         fields.pop("count", 2),
-        date(2026, 11, 30),
+        on,
         None,
         "Concurrente",
         None,
@@ -66,6 +66,17 @@ def _published(world: dict[str, Any], db: Session, principal: str, **fields: Any
         return loans.create(session, actor, _loan_cmd(world, principal, **fields), uuid4()).id
     finally:
         session.close()
+
+
+def _after_installment(db: Session, loan_id: int, number: int) -> date:
+    """A month after that installment's due date: a valid replacement when deferring it."""
+    due = _scalar(
+        db,
+        "SELECT due_on FROM settlements.employee_loan_installments WHERE loan_id = :l AND number = :n",
+        l=loan_id,
+        n=number,
+    )
+    return due + timedelta(days=30)  # type: ignore[no-any-return]
 
 
 def _installment_id(db: Session, loan_id: int, number: int) -> int:
@@ -227,7 +238,7 @@ def test_two_deferrals_of_the_same_installment_at_once_are_one(
 ) -> None:
     loan = _published(world, db, "40000")
     second = _installment_id(db, loan, 2)
-    replacement = [loans.Installment(LATER, Decimal("20000"))]
+    replacement = [loans.Installment(_after_installment(db, loan, 2), Decimal("20000"))]
     holder = _hold(new_session, "SELECT 1 FROM settlements.employee_loans WHERE id = :l FOR UPDATE", l=loan)
     results = _race(
         holder,
@@ -251,7 +262,8 @@ def test_a_deferral_racing_the_reversal_of_its_loan(
 ) -> None:
     loan = _published(world, db, "40000")
     second = _installment_id(db, loan, 2)
-    replacement = [loans.Installment(LATER, Decimal("5000")), loans.Installment(LATER, Decimal("15000"))]
+    later = _after_installment(db, loan, 2)
+    replacement = [loans.Installment(later, Decimal("5000")), loans.Installment(later, Decimal("15000"))]
     holder = _hold(new_session, "SELECT 1 FROM settlements.employee_loans WHERE id = :l FOR UPDATE", l=loan)
     results = _race(
         holder,

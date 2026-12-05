@@ -6,6 +6,7 @@ races are in `test_employee_loans_concurrency.py`; Cajas and the internal accoun
 
 import calendar
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
@@ -58,6 +59,54 @@ def _audit(db: Session, event: str) -> list[Any]:
     )
 
 
+@dataclass(frozen=True)
+class EnzosExample:
+    """Enzo's example schedule: $300.000 in 3 x $100.000, monthly on the 30th from November, so it crosses a year end
+    (30/11, 30/12, 30/01), and the month-ends after it that the deferral tests move installments to.
+
+    The days and months are the example; the year is not. The loan is given today or a few days ago and
+    `due_before_loan` refuses an installment before it, so the example sits in the business year after today's:
+    every date here is after the loan, whatever day the suite runs. Resolve it once per test (`next()`), never at
+    import (`days.py`).
+    """
+
+    year: int
+
+    @classmethod
+    def next(cls) -> "EnzosExample":
+        return cls(today().year + 1)
+
+    def nov(self, day: int) -> date:
+        return date(self.year, 11, day)
+
+    def dec(self, day: int) -> date:
+        return date(self.year, 12, day)
+
+    def following(self, month: int, day: int) -> date:
+        """A day of the year after the first installment's (January onwards)."""
+        return date(self.year + 1, month, day)
+
+    @property
+    def first(self) -> date:
+        return self.nov(30)
+
+    @property
+    def second(self) -> date:
+        return self.dec(30)
+
+    @property
+    def third(self) -> date:
+        return self.following(1, 30)
+
+    @property
+    def after_the_last(self) -> date:
+        """28/02: a month-end after the last installment, where a deferred one goes."""
+        return self.following(2, 28)
+
+    def due(self) -> list[str]:
+        return [self.first.isoformat(), self.second.isoformat(), self.third.isoformat()]
+
+
 def _count(db: Session, table: str) -> int:
     db.rollback()
     query = f"SELECT count(*) FROM settlements.{table}"  # noqa: S608
@@ -71,7 +120,8 @@ def test_a_loan_hands_cash_to_the_employee_with_its_schedule(
     user_as: Callable[..., TestClient], ana: int, funded: dict[str, int], db: Session
 ) -> None:
     client = area_admin(user_as)
-    on, first = days_ago(5), date(2026, 11, 30)
+    example = EnzosExample.next()
+    on, first = days_ago(5), example.first
     created = given(
         client,
         ana,
@@ -88,17 +138,18 @@ def test_a_loan_hands_cash_to_the_employee_with_its_schedule(
     assert (created["funding_account_name"], created["installment_count"], created["first_due_on"]) == (
         "Caja principal",
         3,
-        "2026-11-30",
+        example.first.isoformat(),
     )
     assert legs(created) == [("CASH_BOX", "-300000.00"), ("EMPLOYEE", "300000.00")]
     assert {leg["account_name"] for leg in created["legs"]} == {"Caja principal", "Cuenta interna · Ana Pérez"}
     # Monthly from the first due date, on that day or the last of a shorter month.
+    first_due, second_due, third_due = example.due()
     assert schedule(created) == [
-        (1, "2026-11-30", "100000.00", "SCHEDULED"),
-        (2, "2026-12-30", "100000.00", "SCHEDULED"),
-        (3, "2027-01-30", "100000.00", "SCHEDULED"),
+        (1, first_due, "100000.00", "SCHEDULED"),
+        (2, second_due, "100000.00", "SCHEDULED"),
+        (3, third_due, "100000.00", "SCHEDULED"),
     ]
-    assert (created["scheduled_count"], created["next_due_on"]) == (3, "2026-11-30")
+    assert (created["scheduled_count"], created["next_due_on"]) == (3, first_due)
     # One leg on the internal account, never one per installment.
     assert balance(db, funded["main_cash"]) == Decimal("200000")
     assert balance(db, internal_account(db, ana)) == Decimal("300000")
@@ -125,13 +176,15 @@ def test_a_loan_hands_cash_to_the_employee_with_its_schedule(
 def test_the_last_installment_absorbs_the_rounding(
     user_as: Callable[..., TestClient], ana: int, funded: dict[str, int]
 ) -> None:
-    loan = given(area_admin(user_as), ana, funded["main_cash"], "100000", 3, first_due_on=date(2027, 1, 31))
-    year = 2027
+    # 31/01 → the last day of February → 31/03: the calendar days are the requirement (a shorter month in the
+    # middle). The year is the next one, so the first installment is after today's loan whatever the day.
+    year = today().year + 1
     feb = calendar.monthrange(year, 2)[1]
+    loan = given(area_admin(user_as), ana, funded["main_cash"], "100000", 3, first_due_on=date(year, 1, 31))
     assert schedule(loan) == [
-        (1, "2027-01-31", "33333.33", "SCHEDULED"),
-        (2, f"2027-02-{feb}", "33333.33", "SCHEDULED"),
-        (3, "2027-03-31", "33333.34", "SCHEDULED"),
+        (1, f"{year}-01-31", "33333.33", "SCHEDULED"),
+        (2, f"{year}-02-{feb}", "33333.33", "SCHEDULED"),
+        (3, f"{year}-03-31", "33333.34", "SCHEDULED"),
     ]
     assert sum(Decimal(i["amount"]) for i in loan["installments"]) == Decimal("100000")
     one = given(area_admin(user_as), ana, funded["main_cash"], "0.05", 4)
@@ -361,30 +414,37 @@ def test_the_preview_shows_legs_schedule_and_total_without_writing(
 # --- deferring an installment ---------------------------------------------------------------------
 
 
-def _loan(user_as: Callable[..., TestClient], ana: int, funded: dict[str, int]) -> dict[str, Any]:
-    """$300.000 in 3 x $100.000 on 30/11, 30/12 and 30/01."""
-    return given(area_admin(user_as), ana, funded["main_cash"], "300000", 3, first_due_on=date(2026, 11, 30))
+def _loan(
+    user_as: Callable[..., TestClient], ana: int, funded: dict[str, int], example: EnzosExample
+) -> dict[str, Any]:
+    """$300.000 in 3 x $100.000 on 30/11, 30/12 and 30/01 (`EnzosExample`), given today."""
+    loan = given(area_admin(user_as), ana, funded["main_cash"], "300000", 3, first_due_on=example.first)
+    assert [i["due_on"] for i in loan["installments"]] == example.due()
+    return loan
 
 
 def test_deferring_an_installment_replaces_it_and_keeps_the_history(
     user_as: Callable[..., TestClient], ana: int, funded: dict[str, int], db: Session
 ) -> None:
     """Enzo's example: 300k in 3; deferring #2 gives 1 SCHEDULED, 2 DEFERRED, 3 SCHEDULED, 4 SCHEDULED = 300k."""
-    loan = _loan(user_as, ana, funded)
+    example = EnzosExample.next()
+    loan = _loan(user_as, ana, funded, example)
     entries_before = _count(db, "ledger_entries")
     after = deferred(
-        area_admin(user_as), installment(loan, 2)["id"], [(date(2027, 2, 28), "100000")], reason="Vacaciones"
+        area_admin(user_as), installment(loan, 2)["id"], [(example.after_the_last, "100000")], reason="Vacaciones"
     )
+    first_due, second_due, third_due = example.due()
+    later = example.after_the_last.isoformat()
     assert schedule(after) == [
-        (1, "2026-11-30", "100000.00", "SCHEDULED"),
-        (2, "2026-12-30", "100000.00", "DEFERRED"),
-        (3, "2027-01-30", "100000.00", "SCHEDULED"),
-        (4, "2027-02-28", "100000.00", "SCHEDULED"),
+        (1, first_due, "100000.00", "SCHEDULED"),
+        (2, second_due, "100000.00", "DEFERRED"),
+        (3, third_due, "100000.00", "SCHEDULED"),
+        (4, later, "100000.00", "SCHEDULED"),
     ]
     two, four = installment(after, 2), installment(after, 4)
     assert (two["deferred_reason"], two["deferred_by_name"]) == ("Vacaciones", "Usuario Test")
     assert two["deferred_at"] is not None
-    assert two["replaced_by"] == [{"number": 4, "due_on": "2027-02-28", "amount": "100000.00"}]
+    assert two["replaced_by"] == [{"number": 4, "due_on": later, "amount": "100000.00"}]
     assert (four["deferred_from_id"], four["deferred_from_number"]) == (two["id"], 2)
     active = sum(Decimal(i["amount"]) for i in after["installments"] if i["status"] == "SCHEDULED")
     assert active == Decimal("300000")
@@ -393,21 +453,22 @@ def test_deferring_an_installment_replaces_it_and_keeps_the_history(
     assert _count(db, "ledger_entries") == entries_before
     assert balance(db, internal_account(db, ana)) == Decimal("300000")
     audited = _audit(db, "settlements.employee_finance.employee_loan.deferred")
-    assert audited == [
-        {"reason": "Vacaciones", "replaced_by": [{"number": 4, "due_on": "2027-02-28", "amount": "100000.00"}]}
-    ]
+    assert audited == [{"reason": "Vacaciones", "replaced_by": [{"number": 4, "due_on": later, "amount": "100000.00"}]}]
 
 
 def test_an_installment_may_be_replaced_by_several(
     user_as: Callable[..., TestClient], ana: int, funded: dict[str, int]
 ) -> None:
     """Enzo's example: #2 ($100.000) becomes #4 $40.000 and #5 $60.000, both deferred from 2."""
-    loan = _loan(user_as, ana, funded)
+    example = EnzosExample.next()
+    loan = _loan(user_as, ana, funded, example)
     two = installment(loan, 2)
-    after = deferred(area_admin(user_as), two["id"], [(date(2026, 12, 31), "40000"), (date(2027, 1, 31), "60000")])
+    # Both after #2 (30/12): the next month-ends.
+    dec31, jan31 = example.dec(31), example.following(1, 31)
+    after = deferred(area_admin(user_as), two["id"], [(dec31, "40000"), (jan31, "60000")])
     assert schedule(after)[3:] == [
-        (4, "2026-12-31", "40000.00", "SCHEDULED"),
-        (5, "2027-01-31", "60000.00", "SCHEDULED"),
+        (4, dec31.isoformat(), "40000.00", "SCHEDULED"),
+        (5, jan31.isoformat(), "60000.00", "SCHEDULED"),
     ]
     assert {installment(after, n)["deferred_from_number"] for n in (4, 5)} == {2}
     assert [r["number"] for r in installment(after, 2)["replaced_by"]] == [4, 5]
@@ -418,21 +479,28 @@ def test_a_deferred_installment_is_deferred_again_through_its_replacement(
 ) -> None:
     """A chain 2 → 4 → 6: each link stays as history."""
     client = area_admin(user_as)
-    loan = _loan(user_as, ana, funded)
-    loan = deferred(client, installment(loan, 2)["id"], [(date(2027, 2, 28), "100000")])
+    example = EnzosExample.next()
+    loan = _loan(user_as, ana, funded, example)
+    # Each link goes to month-ends after the one it replaces: 28/02, then 31/03 and 30/04, then 31/05.
+    feb28, mar31, apr30, may31 = (
+        example.after_the_last,
+        *(example.following(m, d) for m, d in ((3, 31), (4, 30), (5, 31))),
+    )
+    loan = deferred(client, installment(loan, 2)["id"], [(feb28, "100000")])
     # Deferring #2 again is refused: it is history; its replacement is what moves.
-    again = defer(client, installment(loan, 2)["id"], [(date(2027, 3, 31), "100000")])
+    again = defer(client, installment(loan, 2)["id"], [(mar31, "100000")])
     assert error(again) == (409, "installment_not_scheduled")
-    loan = deferred(client, installment(loan, 4)["id"], [(date(2027, 3, 31), "30000"), (date(2027, 4, 30), "70000")])
-    loan = deferred(client, installment(loan, 5)["id"], [(date(2027, 5, 31), "30000")])
+    loan = deferred(client, installment(loan, 4)["id"], [(mar31, "30000"), (apr30, "70000")])
+    loan = deferred(client, installment(loan, 5)["id"], [(may31, "30000")])
+    first_due, second_due, third_due = example.due()
     assert schedule(loan) == [
-        (1, "2026-11-30", "100000.00", "SCHEDULED"),
-        (2, "2026-12-30", "100000.00", "DEFERRED"),
-        (3, "2027-01-30", "100000.00", "SCHEDULED"),
-        (4, "2027-02-28", "100000.00", "DEFERRED"),
-        (5, "2027-03-31", "30000.00", "DEFERRED"),
-        (6, "2027-04-30", "70000.00", "SCHEDULED"),
-        (7, "2027-05-31", "30000.00", "SCHEDULED"),
+        (1, first_due, "100000.00", "SCHEDULED"),
+        (2, second_due, "100000.00", "DEFERRED"),
+        (3, third_due, "100000.00", "SCHEDULED"),
+        (4, feb28.isoformat(), "100000.00", "DEFERRED"),
+        (5, mar31.isoformat(), "30000.00", "DEFERRED"),
+        (6, apr30.isoformat(), "70000.00", "SCHEDULED"),
+        (7, may31.isoformat(), "30000.00", "SCHEDULED"),
     ]
     assert [(i["number"], i["deferred_from_number"]) for i in loan["installments"] if i["deferred_from_number"]] == [
         (4, 2),
@@ -447,9 +515,10 @@ def test_a_deferral_adds_up_exactly_with_a_reason(
     user_as: Callable[..., TestClient], ana: int, funded: dict[str, int], db: Session
 ) -> None:
     client = area_admin(user_as)
-    loan = _loan(user_as, ana, funded)
+    example = EnzosExample.next()
+    loan = _loan(user_as, ana, funded, example)
     two = installment(loan, 2)["id"]
-    later = date(2027, 2, 28)
+    later = example.after_the_last  # a valid date: only the amounts or the reason are wrong below
     assert error(defer(client, two, [(later, "99999.99")])) == (422, "replacement_mismatch")
     mismatch = defer(client, two, [(later, "50000"), (later, "60000")])
     assert error(mismatch) == (422, "replacement_mismatch")
@@ -465,47 +534,54 @@ def test_a_deferral_adds_up_exactly_with_a_reason(
 def test_a_replacement_falls_strictly_after_the_deferred_installment(
     user_as: Callable[..., TestClient], ana: int, funded: dict[str, int], db: Session
 ) -> None:
-    """Enzo's adjustment: deferring moves debt later. #2 is due on 30/12/2026; every replacement must be due after
-    it, in order. Bringing installments forward would be another operation, never a deferral."""
+    """Enzo's adjustment: deferring moves debt later. #2 is due on 30/12 (`EnzosExample`); every replacement must be
+    due after it, in order. Bringing installments forward would be another operation, never a deferral. Every date
+    here is derived from #2's due date, and the earlier ones stay after the loan, so each refusal is this rule and
+    never `due_before_loan`."""
     client = area_admin(user_as)
-    loan = _loan(user_as, ana, funded)
+    example = EnzosExample.next()
+    loan = _loan(user_as, ana, funded, example)
     two = installment(loan, 2)
-    assert two["due_on"] == "2026-12-30"
+    due = example.second
+    assert two["due_on"] == due.isoformat()
+    earlier, next_day, a_month_later = due - timedelta(days=15), due + timedelta(days=1), due + timedelta(days=32)
+    assert date.fromisoformat(loan["business_date"]) < earlier
     # 2. The same date is refused; 3. an earlier one too (even if after the loan).
-    same = defer(client, two["id"], [(date(2026, 12, 30), "100000")])
+    same = defer(client, two["id"], [(due, "100000")])
     assert error(same) == (422, "replacement_due_not_after_original")
-    assert same.json()["details"] == {"due_on": "2026-12-30", "deferred_due_on": "2026-12-30"}
-    assert error(defer(client, two["id"], [(date(2026, 12, 15), "100000")])) == (
+    assert same.json()["details"] == {"due_on": due.isoformat(), "deferred_due_on": due.isoformat()}
+    assert error(defer(client, two["id"], [(earlier, "100000")])) == (
         422,
         "replacement_due_not_after_original",
     )
     # 4. Several replacements with one of them earlier: the whole deferral fails, nothing changes.
-    one_earlier = defer(client, two["id"], [(date(2026, 12, 15), "40000"), (date(2027, 1, 31), "60000")])
+    one_earlier = defer(client, two["id"], [(earlier, "40000"), (a_month_later, "60000")])
     assert error(one_earlier) == (422, "replacement_due_not_after_original")
-    assert error(defer(client, two["id"], [(date(2027, 1, 31), "40000"), (date(2027, 1, 15), "60000")])) == (
-        422,
-        "schedule_out_of_order",
-    )
+    # Both after #2 but the second one first: out of order.
+    out_of_order = [(a_month_later, "40000"), (a_month_later - timedelta(days=16), "60000")]
+    assert all(d > due for d, _ in out_of_order)
+    assert error(defer(client, two["id"], out_of_order)) == (422, "schedule_out_of_order")
     assert _count(db, "employee_loan_installments") == 3
     assert installment(client.get(f"{EF}/loans/{loan['id']}").json(), 2)["status"] == "SCHEDULED"
     # 1. The next day is enough; the same day for two replacements keeps the order.
-    loan = deferred(client, two["id"], [(date(2026, 12, 31), "40000"), (date(2026, 12, 31), "60000")])
+    loan = deferred(client, two["id"], [(next_day, "40000"), (next_day, "60000")])
     assert schedule(loan)[3:] == [
-        (4, "2026-12-31", "40000.00", "SCHEDULED"),
-        (5, "2026-12-31", "60000.00", "SCHEDULED"),
+        (4, next_day.isoformat(), "40000.00", "SCHEDULED"),
+        (5, next_day.isoformat(), "60000.00", "SCHEDULED"),
     ]
-    # 5. A chain is checked against the installment being deferred now: #4 is due on 31/12, so 31/12 is refused
-    # (although it is after #2's 30/12) and 01/01 is fine.
+    # 5. A chain is checked against the installment being deferred now: #4 is due the day after #2, so that day is
+    # refused (although it is after #2's date) and the day after it is fine.
     four = installment(loan, 4)["id"]
-    assert error(defer(client, four, [(date(2026, 12, 31), "40000")])) == (422, "replacement_due_not_after_original")
-    loan = deferred(client, four, [(date(2027, 1, 1), "40000")])
-    assert installment(loan, 6)["due_on"] == "2027-01-01"
+    assert error(defer(client, four, [(next_day, "40000")])) == (422, "replacement_due_not_after_original")
+    loan = deferred(client, four, [(next_day + timedelta(days=1), "40000")])
+    assert installment(loan, 6)["due_on"] == (next_day + timedelta(days=1)).isoformat()
 
 
 def test_who_defers(user_as: Callable[..., TestClient], ana: int, funded: dict[str, int]) -> None:
-    loan = _loan(user_as, ana, funded)
+    example = EnzosExample.next()
+    loan = _loan(user_as, ana, funded, example)
     two = installment(loan, 2)["id"]
-    replacement = [(date(2027, 2, 28), "100000")]
+    replacement = [(example.after_the_last, "100000")]
     assert error(defer(outsider(user_as), two, replacement)) == (404, "not_found")
     assert error(defer(area_viewer(user_as), two, replacement)) == (403, "forbidden")
     assert error(defer(area_operator(user_as), two, replacement)) == (403, "forbidden")
@@ -517,10 +593,11 @@ def test_deferring_twice_is_one_deferral_and_a_reused_id_is_a_conflict(
     user_as: Callable[..., TestClient], ana: int, funded: dict[str, int], db: Session
 ) -> None:
     client = area_admin(user_as)
-    loan = _loan(user_as, ana, funded)
+    example = EnzosExample.next()
+    loan = _loan(user_as, ana, funded, example)
     two, three = installment(loan, 2)["id"], installment(loan, 3)["id"]
     request = uuid4()
-    replacement = [(date(2027, 2, 28), "100000")]
+    replacement = [(example.after_the_last, "100000")]
     first = defer(client, two, replacement, request=request)
     again = defer(client, two, replacement, request=request)
     assert (first.status_code, again.status_code) == (200, 200)
@@ -540,8 +617,9 @@ def test_reversing_a_loan_returns_the_money_and_cancels_what_was_scheduled(
     user_as: Callable[..., TestClient], ana: int, funded: dict[str, int], db: Session, post
 ) -> None:  # type: ignore[no-untyped-def]
     client = area_admin(user_as)
-    loan = given(client, ana, funded["main_cash"], "300000", 3, on=days_ago(3), first_due_on=date(2026, 11, 30))
-    loan = deferred(client, installment(loan, 2)["id"], [(date(2027, 2, 28), "100000")])
+    example = EnzosExample.next()
+    loan = given(client, ana, funded["main_cash"], "300000", 3, on=days_ago(3), first_due_on=example.first)
+    loan = deferred(client, installment(loan, 2)["id"], [(example.after_the_last, "100000")])
     # Everything left in the box is moved out afterwards: it is empty now; the reversal still credits it.
     post("CASH_TRANSFER", (funded["main_cash"], "-200000"), (funded["change_cash"], "200000"))
     assert balance(db, funded["main_cash"]) == Decimal("0")
@@ -552,11 +630,12 @@ def test_reversing_a_loan_returns_the_money_and_cancels_what_was_scheduled(
     assert (out["status"], out["balance"], out["scheduled_count"], out["next_due_on"]) == ("REVERSED", "0.00", 0, None)
     assert (out["reversal_reason"], out["reversed_by_name"]) == ("Se cargó a otro empleado", "Usuario Test")
     # Scheduled installments are cancelled; the deferred one stays exactly as it was.
+    first_due, second_due, third_due = example.due()
     assert schedule(out) == [
-        (1, "2026-11-30", "100000.00", "CANCELLED"),
-        (2, "2026-12-30", "100000.00", "DEFERRED"),
-        (3, "2027-01-30", "100000.00", "CANCELLED"),
-        (4, "2027-02-28", "100000.00", "CANCELLED"),
+        (1, first_due, "100000.00", "CANCELLED"),
+        (2, second_due, "100000.00", "DEFERRED"),
+        (3, third_due, "100000.00", "CANCELLED"),
+        (4, example.after_the_last.isoformat(), "100000.00", "CANCELLED"),
     ]
     assert installment(out, 2)["deferred_reason"] == installment(loan, 2)["deferred_reason"]
     assert balance(db, funded["main_cash"]) == Decimal("300000")
@@ -573,7 +652,9 @@ def test_reversing_a_loan_returns_the_money_and_cancels_what_was_scheduled(
     assert error(reverse_loan(client, loan["id"], "Otro motivo", request)) == (409, "idempotency_conflict")
     assert balance(db, funded["main_cash"]) == Decimal("300000")
     # A reversed loan's installments are not deferred any more.
-    assert error(defer(client, installment(out, 4)["id"], [(date(2027, 3, 31), "100000")])) == (
+    # A date after #4 that would otherwise be valid: the refusal is the reversal.
+    after_four = example.following(3, 31)
+    assert error(defer(client, installment(out, 4)["id"], [(after_four, "100000")])) == (
         409,
         "employee_loan_reversed",
     )
