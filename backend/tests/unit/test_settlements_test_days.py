@@ -40,6 +40,17 @@ def test_the_business_day_is_resolved_at_use_time_across_midnight(monkeypatch: p
     assert days.days_ago(12) == date(2026, 2, 26)
 
 
+def test_months_later_counts_calendar_months_from_a_base_date() -> None:
+    # The dates here are the requirement: the helper's own calendar arithmetic, including the year change.
+    assert days.months_later(date(2026, 11, 30), 1, 10) == date(2026, 12, 10)
+    assert days.months_later(date(2026, 12, 5), 1, 10) == date(2027, 1, 10)
+    assert days.months_later(date(2026, 12, 31), 3, 28) == date(2027, 3, 28)
+    assert days.months_later(date(2027, 1, 31), 0, 1) == date(2027, 1, 1)
+    assert days.months_later(date(2026, 1, 15), 24, 10) == date(2028, 1, 10)
+    with pytest.raises(ValueError, match="between 1 and 28"):
+        days.months_later(date(2026, 1, 15), 1, 29)  # a day that some months lack: never decided by the helper
+
+
 def _dotted(node: ast.expr) -> str:
     if isinstance(node, ast.Name):
         return node.id

@@ -6,7 +6,6 @@ shows a loan as one movement (never one per installment) next to R2-R8 movements
 """
 
 from collections.abc import Callable
-from datetime import date
 from decimal import Decimal
 from typing import Any
 
@@ -14,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from tests.modules.settlements.days import months_later, today
 from tests.modules.settlements.employee_finance_support import BASE, EF, error
 from tests.modules.settlements.employee_loan_support import deferred, funded, given, installment, reverse_loan
 from tests.modules.settlements.employee_movement_support import (
@@ -101,8 +101,10 @@ def test_the_internal_account_shows_a_loan_as_one_movement_next_to_the_rest(
     """Loan + shortage + consumption + advance, and a reversed loan: the balance reconciles exactly."""
     settlement = _shortage(as_role, funded, pedro)  # +20.000
     admin = area_admin(user_as)
-    loan = given(admin, pedro, funded["main_cash"], "300000", 3, description="Moto", first_due_on=date(2026, 11, 30))
-    deferred(admin, installment(loan, 2)["id"], [(date(2027, 2, 28), "100000")])  # moves nothing
+    first = months_later(today(), 1, 10)  # the month after the loan
+    loan = given(admin, pedro, funded["main_cash"], "300000", 3, description="Moto", first_due_on=first)
+    later = months_later(first, 3, 10)  # after the last installment
+    deferred(admin, installment(loan, 2)["id"], [(later, "100000")])  # moves nothing
     consumption = registered(admin, "CONSUMPTION", pedro, "20000", description="Gaseosas")  # +20.000
     advance = registered(admin, "ADVANCE", pedro, "50000", funding_account_id=funded["main_cash"])  # +50.000
     wrong = given(admin, pedro, funded["bank"], "10000", 1)  # +10.000

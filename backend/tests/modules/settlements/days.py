@@ -24,3 +24,16 @@ def days_ago(n: int) -> date:
 
 def yesterday() -> date:
     return days_ago(1)
+
+
+def months_later(base: date, months: int, day: int) -> date:
+    """Day `day` of the month that comes `months` after `base`'s month.
+
+    For dates whose meaning is "the following month(s)": an installment schedule, a deferral to a later month.
+    `day` is at most 28 so it exists in every month and the helper never decides a month end; schedules that test
+    the month-end rule build those dates explicitly.
+    """
+    if not 1 <= day <= 28:
+        raise ValueError("day must be between 1 and 28")
+    index = base.year * 12 + base.month - 1 + months
+    return date(index // 12, index % 12 + 1, day)
