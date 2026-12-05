@@ -336,6 +336,18 @@ def kill_evidence(event: str, **detail: Any) -> None:
 
 
 KILLED_IN_THIS_TEST: list[int] = []
+SAMPLING = threading.Event()
+
+
+def sample_until_the_test_ends() -> None:
+    """Through the recovery that follows a kill: every change of processes or service state, once a second."""
+    last: Any = None
+    while SAMPLING.is_set():
+        now = (postgres_processes(), service_record())
+        if now != last:
+            kill_evidence("sample", processes=now[0], service=now[1])
+            last = now
+        time.sleep(1)
 
 
 @pytest.fixture(autouse=True)
@@ -343,6 +355,7 @@ def after_a_kill(request: pytest.FixtureRequest) -> Iterator[None]:
     """After a test that killed PostgreSQL, what was left: the processes and the service, passed or failed."""
     KILLED_IN_THIS_TEST.clear()
     yield
+    SAMPLING.clear()
     if KILLED_IN_THIS_TEST:
         kill_evidence("after_test", test=request.node.name, killed=list(KILLED_IN_THIS_TEST),
                       service=service_record(), processes=postgres_processes())  # fmt: skip
@@ -368,6 +381,9 @@ def kill_postgresql() -> None:
     old = {(p["pid"], p["created"]) for p in before}
     kill_evidence("service_stopped", service=service_record(), processes=after,
                   survivors=[p for p in after if (p["pid"], p["created"]) in old])  # fmt: skip
+    if not SAMPLING.is_set():
+        SAMPLING.set()
+        threading.Thread(target=sample_until_the_test_ends, daemon=True).start()
 
 
 @pytest.mark.criterion("C10-4")
