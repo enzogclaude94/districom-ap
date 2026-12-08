@@ -30,6 +30,7 @@ from districom_backup.offsite import REMOTE_NAME, CryptRemote
 from districom_backup.repo import init_repo
 from districom_backup.restore import RestoreStatus, archive_command, restore
 
+from backups_tests import lab_processes
 from backups_tests.conftest import metrics
 from backups_tests.test_c6_backups import app_sql, start, wait_result
 from districom_ops import (
@@ -37,6 +38,7 @@ from districom_ops import (
     database,
     ntfs,
     permissions,
+    pg_leftovers,
     pg_maintenance,
     safety,
     services,
@@ -336,6 +338,7 @@ def kill_evidence(event: str, **detail: Any) -> None:
 
 
 KILLED_IN_THIS_TEST: list[int] = []
+LAB_FAULTS: list[str] = []  # what made a cut of the laboratory not the cut it must be: the test fails with it
 SAMPLING = threading.Event()
 
 
@@ -352,16 +355,40 @@ def sample_until_the_test_ends() -> None:
 
 @pytest.fixture(autouse=True)
 def after_a_kill(request: pytest.FixtureRequest) -> Iterator[None]:
-    """After a test that killed PostgreSQL, what was left: the processes and the service, passed or failed."""
+    """After a test that killed PostgreSQL, what was left: the processes and the service, passed or failed. A fault
+    of the cut fails the test here: a stop hook's exception is a FAIL verdict to C10, which C10-4 expects."""
     KILLED_IN_THIS_TEST.clear()
+    LAB_FAULTS.clear()
     yield
     SAMPLING.clear()
     if KILLED_IN_THIS_TEST:
         kill_evidence("after_test", test=request.node.name, killed=list(KILLED_IN_THIS_TEST),
-                      service=service_record(), processes=postgres_processes())  # fmt: skip
+                      service=service_record(), processes=postgres_processes(), faults=list(LAB_FAULTS))  # fmt: skip
+    if LAB_FAULTS:
+        pytest.fail("the cut of the laboratory was not atomic (evidence in c10-kill-evidence.jsonl): "
+                    + "; ".join(LAB_FAULTS))  # fmt: skip
+
+
+def lab_fault(text: str, **evidence: Any) -> None:
+    LAB_FAULTS.append(text)
+    kill_evidence("lab_fault", fault=text, **evidence)
+
+
+def instant(created: str) -> datetime:
+    """CIM's ``CreationDate`` as written by ``PROCESSES`` (seven decimals and a Z)."""
+    head, _, rest = created.rstrip("Z").partition(".")
+    return datetime.fromisoformat(f"{head}.{(rest + '000000')[:6]}").replace(tzinfo=UTC)
 
 
 def kill_postgresql() -> None:
+    """The cut of C10-4 and C10-12 (L1, Enzo 2026-12-08): the postmaster is suspended, then ``taskkill /T``.
+
+    Frozen, it can neither create a child nor resume one it created (on Windows a child is created suspended and
+    resumed after its parameters are written), so the tree taskkill reads is the whole instance: no child is born
+    between the read and the kill, which is the race of the incident. Then nothing of the instance may be left
+    when the service reports STOPPED; if something is, the test fails with the evidence (``LAB_FAULTS``). Only
+    after recording that, the leftovers are ended so the next tests start from a clean machine: never instead of
+    failing. If the postmaster outlives taskkill it is resumed (the server back as it was) and the test fails."""
     lines = (install().pg_data / "postmaster.pid").read_text("utf-8").splitlines()
     pid = int(lines[0])
     KILLED_IN_THIS_TEST.append(pid)
@@ -369,18 +396,44 @@ def kill_postgresql() -> None:
     pid_file = {"pid": lines[0], "start": lines[2:3], "port": lines[3:4]}
     postmaster = [p for p in before if p["pid"] == pid]
     kill_evidence("before_kill", pid_file=pid_file, postmaster=postmaster, processes=before, service=service_record())
-    command = ["taskkill.exe", "/T", "/F", "/PID", str(pid)]
-    killed = subprocess.run(command, capture_output=True, text=True, check=False)
-    out, err = killed.stdout.strip(), killed.stderr.strip()
-    kill_evidence("taskkill", returncode=killed.returncode, stdout=out, stderr=err, processes=postgres_processes())
+    if not postmaster:
+        lab_fault(f"postmaster.pid names {pid}, which is not a running postgres.exe")
+        raise RuntimeError(f"no postmaster {pid} to cut")
+    born = instant(postmaster[0]["created"])
+    lab_processes.enable_debug_privilege()
+    handle = lab_processes.open_process(pid)
+    try:
+        status = lab_processes.suspend(handle)
+        suspended_at = datetime.now(UTC)
+        kill_evidence("suspended", ntstatus=status, processes=postgres_processes())
+        if status != 0:
+            lab_fault(f"NtSuspendProcess of the postmaster {pid} returned 0x{status & 0xFFFFFFFF:08X}")
+        command = ["taskkill.exe", "/T", "/F", "/PID", str(pid)]
+        killed = subprocess.run(command, capture_output=True, text=True, check=False)
+        out, err = killed.stdout.strip(), killed.stderr.strip()
+        kill_evidence("taskkill", returncode=killed.returncode, stdout=out, stderr=err, processes=postgres_processes())
+        if not lab_processes.ended(handle, 30):
+            resumed = lab_processes.resume(handle)  # the environment back to a running server; the test fails
+            lab_fault(f"the postmaster {pid} outlived taskkill (rc {killed.returncode}); resumed: 0x{resumed:08X}")
+            raise RuntimeError(f"the postmaster {pid} outlived taskkill")
+    finally:
+        lab_processes.close(handle)
     wait_until(lambda: not database.ready(install()), 60, "PostgreSQL still answers after being killed")
     # The service notices that its server died and stops: only then can it be started again.
     winservice.wait_for(database.PG_SERVICE, {winservice.State.STOPPED}, 120)
-    # Survivors of the killed instance when the service says STOPPED: the moment the next start happens.
     after = postgres_processes()
-    old = {(p["pid"], p["created"]) for p in before}
-    kill_evidence("service_stopped", service=service_record(), processes=after,
-                  survivors=[p for p in after if (p["pid"], p["created"]) in old])  # fmt: skip
+    # What is left of this instance: a child of the killed postmaster (its number, created after it).
+    survivors = [p for p in after if p["parent"] == pid and instant(p["created"]) >= born]
+    kill_evidence("service_stopped", service=service_record(), processes=after, survivors=survivors)
+    late = [p for p in survivors if instant(p["created"]) >= suspended_at]
+    if late:
+        lab_fault("a child was created after the postmaster was suspended", late=late)
+    if survivors:
+        lab_fault("processes of the killed instance outlived the cut", survivors=survivors)
+        for p in survivors:  # recorded above and failing: ended only so the next tests do not inherit them
+            subprocess.run(["taskkill.exe", "/F", "/PID", str(p["pid"])], capture_output=True, check=False)  # noqa: S607
+        wait_until(lambda: not any(alive(p["pid"]) for p in survivors), 60, "a survivor could not be ended")
+        kill_evidence("lab_cleanup", ended=[p["pid"] for p in survivors], processes=postgres_processes())
     if not SAMPLING.is_set():
         SAMPLING.set()
         threading.Thread(target=sample_until_the_test_ends, daemon=True).start()
@@ -1066,3 +1119,146 @@ def test_a_manual_start_outside_districom_is_detected_and_keeps_the_application_
         "sc start con el archivo presente arranca con autovacuum off; DistriCom lo detecta (journal) y mantiene la "
         "aplicación bloqueada hasta que un administrador lo restaura"
     )
+
+
+# --- incident C10-4, L2: an earlier instance that still holds the shared memory (P1, Enzo 2026-12-08) -------------
+# The orphan of the incident without its race: a process of DistriCom's runtime, created suspended (it never runs),
+# the only holder of the segment PostgreSQL 17.6 creates for DistriCom's data directory.
+
+PG_STATE = winservice.State
+
+
+def scan_now() -> pg_leftovers.Scan:
+    return services.leftovers(install())
+
+
+def pg_state() -> winservice.State:
+    return winservice.status(database.PG_SERVICE).state
+
+
+def segment_freed() -> None:
+    """After a clean stop the last handle closes with the last process: the laboratory's holder needs it free."""
+    wait_until(lambda: scan_now().segment is pg_leftovers.Segment.FREE, 30, "the segment was not freed by the stop")
+
+
+def stack_stopped() -> None:
+    cli("services", "stop")
+    assert pg_state() is PG_STATE.STOPPED
+    assert not database.ready(install())
+    segment_freed()
+
+
+def ops_log_lines(event: str, needle: str) -> int:
+    lines = (ROOT / "logs" / "ops.log").read_text("utf-8", errors="replace").splitlines()
+    return sum(1 for line in lines if f'"event": "{event}"' in line and needle in line)
+
+
+@pytest.mark.criterion("C10-4")
+def test_the_segment_looked_for_is_the_one_postgresql_17_6_creates_for_districom_s_data() -> None:
+    assert database.ready(install())
+    assert scan_now().segment is pg_leftovers.Segment.IN_USE  # the running instance's own: the name is right
+    cli("services", "stop")
+    try:
+        found = scan_now()
+        assert found.segment is pg_leftovers.Segment.FREE, found.record()  # a clean stop leaves nothing
+        assert not found.blocks
+    finally:
+        cli("services", "start")
+    back_to_normal()
+
+
+@pytest.mark.criterion("C10-4")
+def test_an_orphan_holding_the_segment_refuses_start_chain_and_the_supervisor_is_named_and_left_alive() -> None:
+    inst = install()
+    stack_stopped()
+    try:
+        with lab_processes.segment_holder(inst.pg_bin("postgres"), pg_leftovers.segment_name(inst.pg_data)) as orphan:
+            found = scan_now()
+            assert found.blocks, found.record()
+            assert [p.pid for p in found.ours] == [orphan.pid], found.record()
+            # start_chain: what services start, the trial, C10's final phase and the automatic recovery run.
+            with pytest.raises(services.PostgresStartError) as caught:
+                services.start_chain(inst, until=services.PG)
+            assert caught.value.refused_before_start
+            assert f"PID {orphan.pid}" in str(caught.value)
+            assert pg_state() is PG_STATE.STOPPED  # never started
+            assert orphan.poll() is None  # detection killed nothing
+            # The supervisor, as at boot (Start-Service DistriComStack).
+            winservice.start(services.STACK)
+            wait_until(lambda: (services.supervisor_state(inst) or {}).get("phase") == "failed", 300,
+                       "the supervisor did not record failed")  # fmt: skip
+            record = services.supervisor_state(inst) or {}
+            assert "PostgreSQL not started" in str(record.get("reason")), record
+            assert [p["pid"] for p in record["postgresql_leftovers"]["ours"]] == [orphan.pid], record  # type: ignore[index]
+            status = json.loads(cli("services", "status").stdout)
+            assert status["supervisor"]["postgresql_leftovers"]["ours"][0]["pid"] == orphan.pid, status
+            assert pg_state() is PG_STATE.STOPPED
+            assert orphan.poll() is None
+            cli("services", "stop")  # before WinSW restarts the supervisor (60 s)
+        # Without the orphan (ended by the test, its owner) the same start goes through.
+        assert not scan_now().blocks
+        cli("services", "start")
+    finally:
+        if not database.ready(inst):
+            cli("services", "start")
+    back_to_normal()
+    metrics["C10-4 huérfano retenido (P1)"] = {"start_chain": str(caught.value)[:300],
+                                              "supervisor": str(record.get("reason"))[:300]}  # fmt: skip
+
+
+@pytest.mark.criterion("C10-4")
+def test_the_automatic_restart_waits_while_an_orphan_holds_the_segment_and_restarts_once_it_is_gone() -> None:
+    inst = install()
+    assert database.ready(inst)
+    held = OperationLock(STATE, "prueba C10-4 reinicio automático").acquire(timeout=30)  # holds the restart back
+    try:
+        subprocess.run(["sc.exe", "stop", database.PG_SERVICE], capture_output=True, check=False)  # noqa: S607
+        winservice.wait_for(database.PG_SERVICE, {PG_STATE.STOPPED}, 120)
+        segment_freed()
+        orphan_cm = lab_processes.segment_holder(inst.pg_bin("postgres"), pg_leftovers.segment_name(inst.pg_data))
+        orphan = orphan_cm.__enter__()
+    finally:
+        held.release()
+    try:
+        needle = f'"pid": {orphan.pid}'
+        wait_until(lambda: needle in json.dumps((services.supervisor_state(inst) or {}).get("postgresql_leftovers")),
+                   120, "the supervisor did not record the orphan")  # fmt: skip
+        time.sleep(20)  # four polls of the supervisor: still refused, logged once
+        assert ops_log_lines("postgresql_not_restarted", needle) == 1
+        assert pg_state() is PG_STATE.STOPPED
+        assert orphan.poll() is None
+    finally:
+        orphan_cm.__exit__(None, None, None)
+    wait_until(lambda: database.ready(inst), 180, "the supervisor did not restart PostgreSQL once the orphan was gone")
+    wait_until(lambda: (services.supervisor_state(inst) or {}).get("postgresql_leftovers") is None, 60,
+               "the diagnosis was not cleared after the restart")  # fmt: skip
+    back_to_normal()
+
+
+@pytest.mark.criterion("C10-4")
+def test_another_installation_and_a_disposable_instance_never_block_a_start() -> None:
+    """Store Sys's PostgreSQL (another executable) and a disposable instance of DistriCom's runtime on another
+    data directory (the dump's restore test) each hold their own segment: neither is DistriCom's."""
+    inst = install()
+    foreign = LAB / "foreign-postgresql" / "bin" / "postgres.exe"
+    foreign.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(inst.pg_bin("postgres"), foreign)
+    stack_stopped()
+    try:
+        with (
+            lab_processes.segment_holder(foreign, pg_leftovers.segment_name(LAB / "foreign-data")) as other,
+            lab_processes.segment_holder(inst.pg_bin("postgres"), pg_leftovers.segment_name(LAB / "disposable")) as own,
+        ):
+            found = scan_now()
+            assert not found.blocks, found.record()
+            assert own.pid in [p.pid for p in found.ours]
+            assert other.pid not in [p.pid for p in (*found.ours, *found.unverified)]
+            assert found.foreign >= 1
+            cli("services", "start")  # the whole start, as before
+            assert database.ready(inst)
+            assert other.poll() is None
+            assert own.poll() is None
+    finally:
+        if not database.ready(inst):
+            cli("services", "start")
+    back_to_normal()

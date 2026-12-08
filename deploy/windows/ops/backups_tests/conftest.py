@@ -45,7 +45,7 @@ CRITERIA_C10: dict[str, str] = {
     "C10-1": "Apagado limpio sin escrituras: PASS, con el comando de prueba, la lista de registros encontrados, repo1 contra el servidor, repo2 descargado y comparado, y evidencia que C9-B verifica",
     "C10-2": "Una escritura del superusuario después del corte da FAIL y la nombra",
     "C10-3": "Un COMMIT de una transacción abierta antes del corte y confirmada después da FAIL",
-    "C10-4": "Un proceso cortado o un apagado inmediato dan FAIL",
+    "C10-4": "Un proceso cortado (corte atómico) o un apagado inmediato dan FAIL; un arranque con un proceso de la instancia anterior reteniendo la memoria compartida se rechaza con diagnóstico, sin matar nada, y otra instalación nunca lo bloquea",
     "C10-5": "Un segmento truncado, faltante o distinto en repo1 o en repo2, o repo2 inalcanzable, dan FAIL y lo nombran, con resultados separados por repositorio",
     "C10-6": "Un hueco desde el backup base más antiguo, o un .history faltante, dan FAIL",
     "C10-7": "Un cambio de timeline legítimo (restauración con promoción) no da un falso FAIL",
