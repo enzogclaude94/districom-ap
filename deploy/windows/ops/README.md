@@ -263,6 +263,22 @@ districom-ops services start
 - Todo arranque de PostgreSQL por DistriCom borra un archivo que haya quedado y verifica el valor original antes de borrar el journal. Mientras el journal exista, la aplicación no arranca.
 - **Riesgo:** un arranque fuera de DistriCom (`sc start`, `pg_ctl`) con el archivo presente deja autovacuum apagado. Se detecta (el journal sigue y la aplicación queda bloqueada) y lo restaura `resume` o el comando de prueba.
 
+**Procesos de una instancia anterior** (incidente C10‑4, P1, aprobado por Enzo el 2026-12-08, `pg_leftovers`). Si un postmaster muere mientras crea un hijo, ese hijo puede quedar vivo, suspendido y reteniendo la memoria compartida. El servicio informa `STOPPED`, y todo arranque termina con `FATAL: pre-existing shared memory block is still in use`, un mensaje que va al registro de eventos de Windows y no al log de PostgreSQL. Por eso, antes de cada arranque de PostgreSQL por DistriCom (`start_chain`, el supervisor al arrancar, su reinicio automático, la recuperación automática y la fase final de C10), y otra vez si un arranque falla:
+- **Rechaza el arranque** solo si sigue existiendo el segmento de **la carpeta de datos de DistriCom**, que es lo mismo que PostgreSQL verifica (`Global\PostgreSQL:<pgdata>`, con `/`). Otra instalación de PostgreSQL, como la de Store Sys o una instancia descartable sobre otra carpeta, tiene otro segmento y nunca bloquea. Con el servicio en marcha no se mira nada: su segmento es suyo.
+- **Informa** los `postgres.exe` cuyo ejecutable es el runtime de DistriCom, con PID, padre (vivo o no) y hora de creación. Los que no se pueden leer figuran como «no verificados» y nunca como de DistriCom. Un proceso del runtime, por sí solo, no bloquea.
+- **Nunca mata procesos, nunca borra `postmaster.pid` y no reintenta.** El reinicio automático del supervisor queda en espera mientras el segmento siga en uso, lo registra una sola vez y arranca cuando deja de estarlo.
+- Si el segmento no se puede verificar, no se rechaza por eso: se escribe la incertidumbre (`postgresql_leftovers_uncertain`) y la protección de PostgreSQL sigue en pie.
+- El diagnóstico queda en `logs\ops.log` (`postgresql_start_refused`, `postgresql_start_failed`, `postgresql_not_restarted`), en el estado del supervisor y en `services status` (`supervisor.postgresql_leftovers`).
+
+Recuperación de administrador, con los PID que da el diagnóstico:
+
+```powershell
+districom-ops services status            # supervisor.postgresql_leftovers: PID, padre, creación, ejecutable
+Get-Process -Id <pid> | Select-Object Id, Path, StartTime   # confirmar que es del runtime de DistriCom
+Stop-Process -Id <pid> -Force            # una decisión del administrador, nunca automática
+districom-ops services start             # o Start-Service DistriComStack si el bloqueo de escrituras sigue (arriba)
+```
+
 Resultados **separados** por chequeo (`cut`, `repo1`, `shutdown`, `wal_after_cut`, `controldata`, `repo2`, y además `autovacuum` y `final`). Quedan en `state\wal-shutdown\<operación>-<hora>\`, que solo leen los administradores (regla de C3), con este contenido:
 - `result.json`;
 - el conjunto fijo;
@@ -281,7 +297,8 @@ Devuelve 0 con PASS, 1 con FAIL y 2 si no empezó. **Nunca apaga Windows** y no 
 
 Pruebas:
 - `tests/test_c10_units.py`, `tests/test_c10_repo2_limits.py`, `tests/test_c10_phases.py` y `tests/test_c10_autovacuum.py` (C10‑U), sin PostgreSQL. Usan un sustituto de rclone que se cuelga o responde y un sustituto de PostgreSQL que aplica el include al recargar;
-- `backups_tests/test_wal_shutdown_c10.py` (C10‑1 a C10‑12), con el servicio real de PostgreSQL 17.6, `repo1` y un `repo2` cifrado, en el job «Windows backups (W2-C6)». Tiene su propio informe, `w2c10-results`.
+- `tests/test_c10_leftovers.py` (P1), con el segmento y los procesos sustituidos;
+- `backups_tests/test_wal_shutdown_c10.py` (C10‑1 a C10‑12), con el servicio real de PostgreSQL 17.6, `repo1` y un `repo2` cifrado, en el job «Windows backups (W2-C6)». Tiene su propio informe, `w2c10-results`. El corte de C10‑4 y C10‑12 es atómico (L1): suspende el postmaster con `NtSuspendProcess` y después hace `taskkill /T`; si queda algo de la instancia, la prueba falla con la evidencia en `test-results\c10-kill-evidence.jsonl`. Las pruebas de C10‑4 sobre P1 (L2) crean el huérfano sin carrera: un `postgres.exe` del runtime, creado suspendido, único dueño del segmento. Las herramientas de laboratorio (`backups_tests/lab_processes.py`) no forman parte del producto.
 
 **PENDIENTE, nunca PASS:**
 - Windows 11 Pro;

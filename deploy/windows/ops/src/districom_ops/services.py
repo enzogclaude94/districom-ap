@@ -63,6 +63,7 @@ from districom_ops import (
     integrity,
     ntfs,
     permissions,
+    pg_leftovers,
     pg_maintenance,
     tasklock,
     wal_phase,
@@ -98,6 +99,16 @@ log = logging.getLogger("districom_ops")
 
 class ServicesError(Exception):
     pass
+
+
+class PostgresStartError(ServicesError):
+    """A start of PostgreSQL refused before it began, or failed, with what was found of an earlier instance
+    (incident C10-4, P1). ``scan`` is ``None`` when nothing could be looked at (the service was not stopped)."""
+
+    def __init__(self, message: str, scan: pg_leftovers.Scan | None, *, refused_before_start: bool) -> None:
+        super().__init__(message)
+        self.scan = scan
+        self.refused_before_start = refused_before_start
 
 
 # --- service definitions -------------------------------------------------------------------------------------
@@ -611,6 +622,40 @@ def check_disk(install: Install) -> backup_disk.DiskCheck:
     return backup_disk.verify(install.services.backup_disk_root, install.services.backup_disk_id, install.pg_data)
 
 
+def leftovers(install: Install) -> pg_leftovers.Scan:
+    """What is left of an earlier PostgreSQL instance of DistriCom: looked at, never stopped or killed."""
+    return pg_leftovers.scan(install.pg_data, install.pg_bin("postgres"))
+
+
+def _refuse_with_leftovers(install: Install) -> None:
+    """Before a start of PostgreSQL (the service not running): the segment of DistriCom's data directory still in
+    use means the start would fail, so it is refused with the processes named, and nothing is killed."""
+    found = leftovers(install)
+    if found.blocks:
+        log.critical("postgresql_start_refused", extra={"reason": "leftover_processes", "leftovers": found.record()})
+        raise PostgresStartError(f"PostgreSQL not started: {found.describe()}", found, refused_before_start=True)
+    if found.segment is pg_leftovers.Segment.UNKNOWN or found.unverified:
+        log.warning("postgresql_leftovers_uncertain", extra={"leftovers": found.record()})
+    elif found.ours:  # e.g. a disposable instance on another data directory: same binary, not in the way
+        log.info("postgresql_runtime_processes", extra={"leftovers": found.record()})
+
+
+def _start_failed(install: Install, name: str, message: str, state: State) -> ServicesError:
+    """The error of a start that did not end ready; for PostgreSQL stopped, with what an administrator needs."""
+    if name != PG:
+        return ServicesError(message)
+    if state is not State.STOPPED:  # an instance may still be running: blaming leftovers could be false
+        return PostgresStartError(f"{message}; earlier instance not checked ({state.name})", None,
+                                  refused_before_start=False)  # fmt: skip
+    found = leftovers(install)
+    log.error("postgresql_start_failed", extra={"leftovers": found.record()})
+    if found.blocks or found.ours or found.unverified or found.segment is pg_leftovers.Segment.UNKNOWN:
+        detail = found.describe()
+    else:
+        detail = "no process of an earlier instance found: PostgreSQL's reason is in the Application event log"
+    return PostgresStartError(f"{message}: {detail}", found, refused_before_start=False)
+
+
 def _start(install: Install, name: str) -> None:
     state_dir = install.layout.state
     if name == PG:
@@ -633,6 +678,7 @@ def _start(install: Install, name: str) -> None:
             except pg_maintenance.SuspensionError as exc:
                 log.critical("postgresql_start_refused", extra={"reason": "autovacuum_file", "detail": str(exc)})
                 raise ServicesError(f"PostgreSQL not started: {exc}") from exc
+            _refuse_with_leftovers(install)  # incident C10-4: a start that would fail is not attempted
         log.info("service_starting", extra={"service": name})
         winservice.start(name)
         winservice.wait_for(name, {State.RUNNING, State.STOPPED}, START_SECONDS)
@@ -640,9 +686,9 @@ def _start(install: Install, name: str) -> None:
     while not ready(install, name):
         state = winservice.status(name).state
         if state is not State.RUNNING and state is not State.START_PENDING:
-            raise ServicesError(f"{name} stopped while starting ({state.name})")
+            raise _start_failed(install, name, f"{name} stopped while starting ({state.name})", state)
         if time.monotonic() > deadline:
-            raise ServicesError(f"{name} did not become ready in {START_SECONDS} s")
+            raise _start_failed(install, name, f"{name} did not become ready in {START_SECONDS} s", state)
         time.sleep(1)
     log.info("service_ready", extra={"service": name, "seconds": round(time.monotonic() - started, 1)})
     if name == PG:
@@ -798,8 +844,18 @@ def _own_service_pid() -> int:
         return 0
 
 
-def _record_phase(install: Install, run: dict[str, object], phase: str, reason: str | None = None) -> None:
-    _write_json(install.layout.state / SUPERVISOR_STATE, {**run, "phase": phase, "reason": reason})
+def _record_phase(
+    install: Install, run: dict[str, object], phase: str, reason: str | None = None, **extra: object
+) -> None:
+    _write_json(install.layout.state / SUPERVISOR_STATE, {**run, "phase": phase, "reason": reason, **extra})
+
+
+def _note_leftovers(install: Install, found: pg_leftovers.Scan | None) -> None:
+    """The supervisor's state carries the last diagnosis of an earlier instance (``None`` once PostgreSQL runs)."""
+    record = supervisor_state(install) or {}
+    value = found.record() if found is not None else None
+    if record.get("postgresql_leftovers") != value:
+        _write_json(install.layout.state / SUPERVISOR_STATE, {**record, "postgresql_leftovers": value})
 
 
 def _pending_request(install: Install) -> str | None:
@@ -886,7 +942,8 @@ def status_report(install: Install) -> dict[str, object]:
         }
     disk = check_disk(install)
     record = supervisor_state(install) or {}
-    supervisor = {"phase": record.get("phase"), "reason": record.get("reason"), "request": record.get("request")}
+    supervisor = {"phase": record.get("phase"), "reason": record.get("reason"), "request": record.get("request"),
+                  "postgresql_leftovers": record.get("postgresql_leftovers")}  # fmt: skip
     try:
         journal = write_block.read_journal(install.layout.state)
         block = {"state": journal.state.value, "operation": journal.owner, "step": journal.step}
@@ -941,7 +998,11 @@ def _decide_and_start(
     except (ServicesError, ServiceError) as exc:
         log.error("services_start_failed", extra={"reason": str(exc)})
         stop_chain(install)
-        _record_phase(install, run, "failed", "a service did not start")
+        if isinstance(exc, PostgresStartError):  # incident C10-4: the administrator reads why in the status
+            found = exc.scan.record() if exc.scan is not None else None
+            _record_phase(install, run, "failed", f"a service did not start: {exc}", postgresql_leftovers=found)
+        else:
+            _record_phase(install, run, "failed", "a service did not start")
         return 4
     if reasons:
         # A resume interrupted after ALLOW_CONNECTIONS true: the flag back to false, the rest for a resume.
@@ -1006,15 +1067,26 @@ def _watch(install: Install, stop: threading.Event, poll_seconds: float) -> None
                 log.warning("postgresql_not_restarted", extra={"reason": why})
                 held_back = why
             continue
-        held_back = ""
         try:
+            found = leftovers(install)
+            if found.blocks:  # incident C10-4: no restart while an earlier instance holds the segment
+                why = f"PostgreSQL not started: {found.describe()}"
+                if why != held_back:  # once per cause; an administrator ends the process, then it restarts
+                    log.critical("postgresql_not_restarted", extra={"reason": why, "leftovers": found.record()})
+                    _note_leftovers(install, found)
+                    held_back = why
+                continue
+            held_back = ""
             log.error("postgresql_stopped_unexpectedly", extra={"restarts_last_hour": len(restarts)})
             restarts.append(now)
             try:
                 _start(install, PG)
                 log.info("postgresql_restarted")
+                _note_leftovers(install, None)
             except (ServicesError, ServiceError) as exc:
                 log.critical("postgresql_not_restarted", extra={"reason": str(exc)})
+                if isinstance(exc, PostgresStartError) and exc.scan is not None:
+                    _note_leftovers(install, exc.scan)
         finally:
             lock.release()
 
