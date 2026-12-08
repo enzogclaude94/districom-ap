@@ -262,3 +262,12 @@ def test_the_automatic_recovery_refuses_with_the_diagnosis_and_starts_nothing(
     assert reasons[0].startswith("automatic recovery refused: PostgreSQL not started")
     assert "PID 7756" in reasons[0]
     assert fake.actions == ["scan"]
+
+
+def test_the_nt_path_of_an_executable_is_read_through_its_drive_letter() -> None:
+    """From the system's process list (the supervisor cannot open PostgreSQL's processes): an NT path."""
+    devices = {"C:": r"\Device\HarddiskVolume3", "D:": r"\Device\HarddiskVolume30"}
+    nt = r"\Device\HarddiskVolume3\DistriCom\runtime\postgresql-17.6\pgsql\bin\postgres.exe"
+    assert pg_leftovers.dos_path(nt, devices) == str(RUNTIME)
+    assert pg_leftovers.dos_path(r"\Device\HarddiskVolume30\x\postgres.exe", devices) == r"D:\x\postgres.exe"
+    assert pg_leftovers.dos_path(r"\Device\HarddiskVolume7\x\postgres.exe", devices) is None

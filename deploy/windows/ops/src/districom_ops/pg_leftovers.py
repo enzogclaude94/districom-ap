@@ -146,11 +146,38 @@ def scan(
 
 _EPOCH = datetime(1601, 1, 1, tzinfo=UTC)
 
+
+def _filetime(ticks: int) -> str:
+    return (_EPOCH + timedelta(microseconds=ticks // 10)).isoformat(timespec="microseconds")
+
+
+def dos_path(nt_path: str, devices: dict[str, str]) -> str | None:
+    """``\\Device\\HarddiskVolume3\\DistriCom\\...`` as ``C:\\DistriCom\\...``, from the drive letters' devices;
+    ``None`` when no drive letter maps to it (the executable is then not verified)."""
+    for letter, device in devices.items():
+        if device and nt_path.lower().startswith(device.lower() + "\\"):
+            return letter + nt_path[len(device) :]
+    return None
+
+
 if sys.platform == "win32":
     import ctypes
     from ctypes import wintypes
 
     _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _ntdll = ctypes.WinDLL("ntdll")
+
+    class _UnicodeString(ctypes.Structure):
+        _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT), ("Buffer", ctypes.c_void_p)]
+
+    class _ProcessIdInfo(ctypes.Structure):
+        _fields_ = [("ProcessId", ctypes.c_void_p), ("ImageName", _UnicodeString)]
+
+    _ntdll.NtQuerySystemInformation.argtypes = [ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong,
+                                                ctypes.POINTER(ctypes.c_ulong)]  # fmt: skip
+    _ntdll.NtQuerySystemInformation.restype = ctypes.c_long
+    _k32.QueryDosDeviceW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    _k32.QueryDosDeviceW.restype = wintypes.DWORD
 
     class _Entry(ctypes.Structure):
         _fields_ = [
@@ -215,11 +242,59 @@ if sys.platform == "win32":
             times = [wintypes.FILETIME() for _ in range(4)]
             created = None
             if _k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
-                ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
-                created = (_EPOCH + timedelta(microseconds=ticks // 10)).isoformat(timespec="microseconds")
+                created = _filetime((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
             return image, created
         finally:
             _k32.CloseHandle(handle)
+
+    # The supervisor's account cannot open another account's process (the orphan runs as PostgreSQL's service). The
+    # system's process list gives anybody the creation time and the executable without opening the process.
+    _MISMATCH = -1073741820  # STATUS_INFO_LENGTH_MISMATCH
+
+    def _created_times() -> dict[int, str]:
+        """SystemProcessInformation (5): creation time by process, 64-bit layout (CreateTime +32, PID +80)."""
+        if ctypes.sizeof(ctypes.c_void_p) != 8:
+            return {}
+        size = 1 << 20
+        for _ in range(8):
+            buffer = ctypes.create_string_buffer(size)
+            needed = ctypes.c_ulong()
+            status = _ntdll.NtQuerySystemInformation(5, buffer, size, ctypes.byref(needed))
+            if status == _MISMATCH:
+                size = max(size * 2, needed.value + 65536)
+                continue
+            if status != 0:
+                return {}
+            break
+        else:
+            return {}
+        found: dict[int, str] = {}
+        offset = 0
+        while True:
+            following = ctypes.c_ulong.from_buffer(buffer, offset).value
+            ticks = ctypes.c_int64.from_buffer(buffer, offset + 32).value
+            pid = ctypes.c_size_t.from_buffer(buffer, offset + 80).value
+            if ticks > 0:
+                found[pid] = _filetime(ticks)
+            if not following:
+                return found
+            offset += following
+
+    def _devices() -> dict[str, str]:
+        devices: dict[str, str] = {}
+        target = ctypes.create_unicode_buffer(1024)
+        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            if _k32.QueryDosDeviceW(f"{letter}:", target, 1024):
+                devices[f"{letter}:"] = target.value
+        return devices
+
+    def _nt_image(pid: int, devices: dict[str, str]) -> str | None:
+        """SystemProcessIdInformation (88): the executable of any process, as an NT path."""
+        name = ctypes.create_unicode_buffer(1024)
+        info = _ProcessIdInfo(pid, _UnicodeString(0, ctypes.sizeof(name), ctypes.addressof(name)))
+        if _ntdll.NtQuerySystemInformation(88, ctypes.byref(info), ctypes.sizeof(info), None) != 0:
+            return None
+        return dos_path(ctypes.wstring_at(info.ImageName.Buffer, info.ImageName.Length // 2), devices)
 
     def _processes() -> list[Process]:
         snapshot = _k32.CreateToolhelp32Snapshot(_SNAPPROCESS, 0)
@@ -239,11 +314,15 @@ if sys.platform == "win32":
         finally:
             _k32.CloseHandle(snapshot)
         found: list[Process] = []
+        times = _created_times()
+        devices = _devices() if listed else {}
         for pid, parent in listed:
             image, created = _details(pid)
+            image = image or _nt_image(pid, devices)
+            created = created or times.get(pid)
             alive: bool | None = False
             if parent in parents:  # a process with that number: the parent, or a newer one that reused it
-                parent_created = _details(parent)[1]
+                parent_created = times.get(parent) or _details(parent)[1]
                 alive = None if parent_created is None or created is None else parent_created <= created
             found.append(Process(pid, parent, image, created, alive))
         return found
