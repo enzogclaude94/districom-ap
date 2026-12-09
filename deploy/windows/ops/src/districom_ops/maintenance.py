@@ -36,7 +36,7 @@ from pathlib import Path
 
 from districom_backup.repo import fsync_dir
 
-from districom_ops import tasklock
+from districom_ops import tasklock, wal_phase
 from districom_ops.oplock import OperationLock
 from districom_ops.oplog import Event, Kind, OperationsLog
 
@@ -162,8 +162,12 @@ class MaintenanceWindow:
     def close(
         self, operation_id: str, end: Event = Event.COMPLETED, lock: OperationLock | None = None, **detail: str
     ) -> None:
-        """Close the window of ``operation_id`` and end that operation. Any other id is refused."""
+        """Close the window of ``operation_id`` and end that operation. Any other id is refused, and so is any
+        close while C10 verifies repo2 without the operations lock (W2-C10): its window must stay."""
         with self._locked(lock, "maintenance_close") as held:
+            refused = wal_phase.refusal(self.path.parent, "maintenance close")
+            if refused:
+                raise MaintenanceError(refused)
             self._close(operation_id, end, **detail)
             # Only orphans (their requester died): a valid request belongs to an operation still running.
             tasklock.reconcile(self.path.parent, held)

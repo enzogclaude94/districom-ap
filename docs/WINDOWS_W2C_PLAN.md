@@ -756,10 +756,115 @@ Lo que estaba en `main` (`274ad4d`) antes de la revisión:
    - **C10‑6 (negativa):** un hueco en la secuencia, o un `.history` faltante con un cambio de timeline, da FAIL.
    - **C10‑7 (positiva):** un cambio de timeline legítimo (después de una restauración con promoción) no da un falso FAIL.
    - **C10‑8:** la lista de registros permitidos se valida contra lo que PostgreSQL 17 escribe realmente, en CI con la versión fijada.
+   - **C10‑9 y C10‑10:** una lectura después del corte (`FPI_FOR_HINT`) da FAIL; sin su bloqueo, con un pedido vivo o con una tarea pesada, C10 no empieza.
+   - **C10‑11 y C10‑12 (2026-11-30):** las tres fases con `operations.lock` libre durante `repo2`, y la suspensión de autovacuum (abajo).
 5. **Riesgos:** los nombres de registros de `pg_waldump` pueden cambiar entre versiones mayores. La versión se fija y C10‑5 lo detecta si cambia.
 6. **CI / laboratorio:**
    - **En CI:** todo.
    - **PENDIENTE:** el mismo procedimiento con PostgreSQL como servicio en Windows 11 Pro y discos reales.
+
+   **Decisiones de Enzo del 2026-11-27** (autorización de C10):
+   - **D1, con condiciones.** `offsite push` sincrónico, y luego descarga real desde `repo2` cifrado con comparación de contenido. El conjunto exacto de segmentos y `.history` se fija antes. Ni el éxito de la subida ni los metadatos son evidencia. `repo1` también se comprueba, con resultados separados por repositorio.
+   - **D2.** Si `repo2` no está o no verifica, da FAIL con la evidencia incompleta y el motivo. C10 no decide el apagado de Windows ni inventa un modo degradado: eso es de C11.
+   - **D3.** `FPI_FOR_HINT` después del corte da FAIL. La lista es cerrada y se valida contra PostgreSQL 17.6. Ampliarla requiere evidencia y aprobación, nunca solo un CI en verde.
+   - **D4.** C10 corre en el job «Windows backups (W2-C6)», con sus criterios en un informe propio. Siguen siendo 13 jobs.
+
+   **Precisiones de la implementación (PR #98, `districom_ops/wal_shutdown.py`):**
+   - **No corre SQL después del corte.** El `CHECKPOINT`, el punto de restauración y `pg_switch_wal()` van en una sola sesión, y la espera del archivado mira el archivo en `repo1`. Motivo: con sumas de control, la primera lectura de una página después de un checkpoint escribe `FPI_FOR_HINT`, y una sesión nueva lee el catálogo; se observó en PostgreSQL 16 y 17 mientras se desarrollaba. El `CHECKPOINT` previo evita, además, que un checkpoint por tiempo caiga entre el corte y el apagado.
+   - **El apagado escribe WAL propio.** Con el archivado activo y WAL desde el corte (por ejemplo, el `RUNNING_XACTS` del background writer), el apagado hace un `XLOG/SWITCH` antes de su `CHECKPOINT_SHUTDOWN`. Ese segmento queda archivado y puede desaparecer de `pg_wal`, así que el WAL posterior al corte se lee del servidor o de su copia en `repo1` (si están las dos, deben ser iguales). El informe separa los registros del apagado (`shutdown`), los de control permitidos (`control`) y los incompatibles.
+   - **Orden: `repo2` después del apagado.** Cambia el paso 2 del diseño original; **Enzo lo aprobó el 2026-11-30**. El conjunto que se verifica en `repo2` se fija antes del apagado y no cambia por apagar. Así PostgreSQL corre lo mínimo después del corte (sin checkpoints por tiempo, sin `archive_timeout`, sin autovacuum mientras dura la subida) y la lista cerrada no necesita ampliarse.
+   - **Conjunto fijo.** Va desde el backup base más nuevo hasta el segmento del corte, más los `.history` de la historia; se verifica por contenido en los dos repositorios. Lo que va desde el backup base más antiguo hasta el más nuevo se controla por continuidad (presencia y tamaño): su contenido lo verificó el cierre de su día, y la descarga completa queda para C7.
+   - **Referencia de cada archivo.** Es el archivo del servidor mientras el servidor lo tiene; si ya no lo tiene, la copia de `repo1`. Si `repo1` no verifica, no se hace el push a `repo2`, y `repo2` se comprueba igual, por separado.
+   - **El punto de restauración del día es `districom-c10-<fecha>-<operación>`.** Se verifica que el segmento archivado del corte termine con él y con el switch.
+   - **Diagnóstico** en `state\wal-shutdown\` (solo administradores, regla nueva de C3). La evidencia de un PASS lista el segmento del corte y los `.history` en `repo1` y, para `repo2`, las copias descargadas en el diagnóstico. Re-hashearlas después prueba que no cambiaron, no que el remoto siga igual.
+   - **`wal verify-shutdown`** es solo una prueba de administrador: vuelve a arrancar PostgreSQL, revierte el bloqueo y cierra la ventana. «Si algo no cierra… se arranca la base sin la app, se repite y se avisa» es de C11.
+   - **Riesgos que quedan para C11 y C7:**
+     - ~~autovacuum, o cualquier actividad interna entre el corte y el apagado, da FAIL~~ (superado el 2026-11-30: autovacuum queda suspendido durante C10, ver el estado vigente abajo); cualquier otra actividad interna entre el corte y el apagado sigue dando FAIL (el lado seguro);
+     - la duración del push y de la descarga en el enlace real es desconocida;
+     - la carpeta de diagnóstico crece unos 16 MB por cierre: limpiarla es de C8 o C11;
+     - para re-verificar la evidencia al arrancar, el supervisor necesita leer las copias que lista (en `repo1` y en `state\wal-shutdown\`), y hoy no tiene ese permiso: la recuperación automática quedaría bloqueada, que es el lado seguro. Lo resuelve C11;
+     - C10 no prueba que las copias restauren: eso es C7.
+
+   **Revisión de Enzo del 2026-11-30 (PR #98):**
+   - **Garantías exactas de WAL por repositorio.** Lo que cubre `repo2` y lo que cubre la verificación del apagado son **garantías distintas, no equivalentes**:
+     - **`repo1`, conjunto fijo** (desde el inicio del backup base más nuevo hasta el segmento del corte, más los `.history`): cada archivo está y está entero. Su SHA‑256 coincide con el del servidor **solo para los archivos que el servidor todavía tiene en `pg_wal`** (`compared_with_server`); para el resto, la copia de `repo1` es la referencia y no se compara con nada independiente. El segmento archivado del corte se lee con `pg_waldump` y termina con este punto de restauración y este switch.
+     - **`repo1`, segmentos anteriores** (desde el backup base más antiguo): presencia y tamaño, sin contenido.
+     - **`repo2`, conjunto fijo:** se descarga, se descifra y coincide por SHA‑256 con la referencia. **El conjunto remoto certificado llega hasta el LSN de corte**, y nada más.
+     - **`repo2`, segmentos anteriores:** presencia y tamaño según el listado del remoto. Los backups base de `repo2` se suben pero C10 no los verifica.
+     - **El WAL del apagado** (lo posterior al segmento del corte: `RUNNING_XACTS`, el `SWITCH` y el `CHECKPOINT_SHUTDOWN`) se verifica **por separado**: `pg_waldump` y `pg_controldata` sobre el servidor, o sobre `repo1` si el apagado ya lo archivó (y si están las dos copias, deben ser iguales). Prueba que **después del corte no se escribió nada más que el apagado**. No prueba que ese WAL esté fuera del equipo: el segmento del `CHECKPOINT_SHUTDOWN` queda incompleto, no se archiva hasta el próximo arranque y **`repo2` nunca lo certifica**. Para recuperar hasta el corte no hace falta.
+   - **Lo que C7 deberá exigir para demostrar la recuperabilidad:**
+     - restaurar **solo desde `repo2`** (y, aparte, solo desde `repo1`) el backup base más nuevo y el conjunto fijo, con `recovery_target_name` igual al punto de restauración del día (o el LSN de corte), y comprobar que los datos coinciden con una marca escrita antes del corte;
+     - verificar el contenido del backup base en `repo2` (su manifiesto o `pg_verifybackup`), que C10 no verifica;
+     - verificar por contenido los segmentos anteriores de `repo2` si se promete restaurar desde el backup base más antiguo (C10 solo mira presencia y tamaño);
+     - una restauración que cruce un cambio de timeline con su `.history`;
+     - que no se necesite nada posterior al corte (el WAL del apagado no está en `repo2`), y el tiempo real de la restauración.
+   - **Lo que C11 deberá exigir para aceptar el cierre:**
+     - C10 en PASS con los dos repositorios. Si `repo2` da FAIL, la política es de C11 (D2); C10 no decide nada más;
+     - la evidencia aceptada por C9‑B (`evidence_problems` al guardarla y `verify_evidence` al usarla) y el paso a `closed_complete` con `complete()`;
+     - no tocar `pg_wal` entre el cierre y el próximo arranque: el WAL del apagado solo vive ahí y en `repo1`;
+     - que el supervisor pueda leer las copias que lista la evidencia (hoy no puede: riesgo ya anotado);
+     - la configuración de autovacuum restaurada y verificada antes de habilitar las escrituras (protocolo aprobado e implementado, abajo).
+   - **Tope de `repo2` (implementado en la revisión del 2026-11-30, se mantiene).** Antes, cada llamada a rclone tenía 6 h de tope, y había una llamada para el push, una por tanda de 32 descargas y una para el listado: más de 18 h sin red. Ahora **todo el paso de `repo2` tiene un solo tope**, `REPO2_SECONDS` = 1800 s, que cuenta desde la primera llamada. Además:
+     - rclone recibe sus propios tiempos de red (`--contimeout 30s`, `--timeout 120s`, 2 reintentos);
+     - al llegar al tope, ante un pedido de cancelación o ante cualquier interrupción de C10, **se mata rclone con todos sus procesos** (Job Object, abajo) y se confirma que terminaron;
+     - la salida va a archivos y no a pipes, para que ningún proceso suelto deje a C10 esperando;
+     - los archivos que no se llegaron a bajar figuran como «no verificados», nunca como «faltantes»;
+     - el resultado es FAIL con ese motivo (D2).
+
+   **Aprobación de diseño de Enzo del 2026-11-30 (PR #98): contrato nuevo de `operations.lock` en C10.** C10 corre en tres fases:
+   1. **Local**, con `operations.lock` y `backup.lock`: precondiciones, suspensión de autovacuum, corte, conjunto fijo, `repo1`, apagado (con PostgreSQL detenido se borra el archivo de mantenimiento), `pg_waldump` y `pg_controldata`. Acá el contrato de C9‑A no cambia: un `services stop` se rechaza en `LOCK_SECONDS` (10 s) y nombra a `wal_verify_shutdown`. Esta fase no tiene pasos de red; sus topes son el bloqueo (60 + 15 s), los workers de autovacuum (120 s), el archivado (300 s), el apagado (300 s) y las herramientas locales (600 s cada una).
+   2. **Red**, solo con `backup.lock`: `repo2`, acotado y cancelable. `state\wal-shutdown-phase.json` registra la fase `repo2` con el dueño, el PID y un resumen SHA‑256 del token (nunca el token). Ese registro es persistente y auditable, pero **no decide solo**: cuenta como vivo únicamente si el sistema operativo dice que `backup.lock` está tomado y `running.json` es de ese mismo C10. El registro de un C10 que murió nunca cuenta como vivo.
+   3. **Final:** C10 vuelve a tomar `operations.lock` con el mismo objeto (el mismo token), con una espera acotada (`REACQUIRE_SECONDS` = 300 s), y **revalida todo antes de aceptar el resultado**: que el lock es suyo según el sistema operativo y el registro del dueño tiene su token; que la ventana abierta y el bloqueo C9‑B siguen siendo de su operación con ese token; que el registro de fase es suyo; que PostgreSQL sigue detenido, sin `postmaster.pid`, y que `pg_controldata` (estado, checkpoint y timeline) no cambió. **Conservar el token no prueba exclusividad** en el intervalo en que el lock estuvo libre: por eso se revisa todo de nuevo.
+
+   Durante la fase de red:
+   - la ventana de mantenimiento y el bloqueo C9‑B siguen;
+   - se rechazan el arranque de PostgreSQL por DistriCom (el supervisor, `services start`, `--direct`), `maintenance close`, `resume` y `revert`. Las tareas pesadas las frena `backup.lock`, y `maintenance open`, la ventana abierta;
+   - **`services stop` interrumpe C10.** Deja su pedido de cancelación (el lock está libre) y espera `backup.lock`. C10 lo ve en a lo sumo 0,5 s, mata el árbol de rclone, **confirma con el sistema operativo que terminó** y recién ahí borra su `running.json` y suelta `backup.lock`. El stop termina sin esperar los 1800 s. Si el fin del árbol no se puede confirmar, `backup.lock` no se suelta antes de tiempo;
+   - rclone corre dentro de un **Job Object** con `KILL_ON_JOB_CLOSE`. Se crea suspendido, se asigna al job y recién entonces arranca, así ningún hijo escapa. Se mata con `TerminateJobObject` y el fin se confirma con `ActiveProcesses` = 0. Si C10 muere, Windows cierra el job y mata el árbol (`districom_ops/proctree.py`).
+
+   Cómo termina:
+   - si otra operación pidió parar, si el lock no se recuperó a tiempo (`lock_lost`) o si algo cambió, el resultado es **FAIL**, y el ensayo **no arranca PostgreSQL ni revierte el bloqueo como si C10 hubiera terminado bien**: deja la ventana, el bloqueo y PostgreSQL detenido para la recuperación administrativa (paso `wal_shutdown_left_blocked` en el registro de operaciones);
+   - un C10 que muere en la fase de red deja lo mismo, y el registro de fase queda en `repo2` como auditoría;
+   - **recuperación administrativa** (README de ops): `services stop` (siempre permitido), `maintenance close --operation <op> --reverted`, luego arrancar el servicio `DistriComStack` como al iniciar Windows (`services start` se niega mientras el bloqueo sigue; el supervisor arranca PostgreSQL solo, queda `blocked` y muestra autovacuum restaurado), luego `resume --operation <op> --reason …`, y al final `services stop` y `services start`. Un `resume` con la ventana de C10 abierta se rechaza.
+
+   **Suspensión temporal de autovacuum (protocolo aprobado por Enzo el 2026-11-30, `districom_ops/pg_maintenance.py`).**
+   - `districom.conf` termina con un `include_if_exists` del archivo de mantenimiento. Mientras el archivo no existe, la línea no cambia nada: CI lo verifica con el valor original `on` y su origen por defecto. `tasks install` agrega la línea a un clúster existente.
+   - **Ruta absoluta (desvío del texto aprobado, aceptado por Enzo el 2026-12-04):** la línea usa una ruta absoluta, `<raíz>/state/pg-maintenance/districom-maintenance.conf`, y no una relativa al directorio de datos. Motivo: el supervisor (la cuenta del stack) no tiene acceso a `pgdata` y necesita borrar un archivo que haya quedado antes de arrancar PostgreSQL. Regla nueva de C3 para esa carpeta: PostgreSQL lee, el stack lee y borra pero nunca escribe, y nadie más hereda. Las garantías de C3 se mantienen sin excepción: `READ_DELETE` no tiene bits de escritura de datos, atributos, permisos ni propietario. Lo prueban `tests/test_permissions_units.py` (la regla y lo que hereda un archivo de la carpeta) y, en Windows real, C10‑12 (la lista efectiva de la carpeta y del archivo según `permissions.verify`).
+   - **Antes del corte**, con SQL todavía permitido:
+     1. el journal `autovacuum-suspension.json`, primero, con el dueño, el valor original, su `source` y su `sourcefile`;
+     2. después, el archivo con `autovacuum = off`;
+     3. `pg_reload_conf()`;
+     4. en `pg_settings`, el valor efectivo `off` **y su origen en ese archivo** (verificado en PostgreSQL 17.6).
+   - Se rechaza, sin cambiar nada, si el valor viene de `postgresql.auto.conf` (lo anularía, y nunca se toca), si falta el include o si quedó una suspensión anterior.
+   - Se espera a lo sumo 120 s a que terminen los workers. **Nunca se termina un worker**, normal o antiwraparound. Si queda alguno, no hay corte y se restaura.
+   - **Después del corte no corre SQL:** el archivo se borra con PostgreSQL detenido, después del apagado.
+   - **Todo arranque de PostgreSQL por DistriCom** (el supervisor, `services start`, el ensayo y la recuperación automática pasan por `services._start`) borra un archivo que haya quedado **antes** de arrancar. Después del arranque comprueba que el valor efectivo es el original y recién entonces borra el journal.
+   - Si PostgreSQL siguió corriendo después de una interrupción, un camino de administrador (el ensayo o `resume`) quita el archivo, hace `pg_reload_conf()` y verifica el valor y su origen antes de que vuelvan las escrituras. Si la interrupción fue después del corte, el resultado ya es FAIL y ese reload no forma parte de la verificación.
+   - Mientras exista el journal se niegan el arranque de la aplicación (`start_blockers`), la recuperación automática y `revert`. Si no se puede mostrar restaurado, todo queda bloqueado hasta que actúe un administrador. El journal no exige escritura del stack: lo que decide es el archivo, la presencia del journal y el valor efectivo.
+   - **Riesgo documentado, arranque fuera de DistriCom:** con `sc start` o `pg_ctl` y el archivo presente, PostgreSQL arranca con autovacuum apagado (los vacuums antiwraparound corren igual). DistriCom no lo puede impedir, pero lo **detecta**: el journal sigue y la aplicación queda bloqueada hasta que un administrador lo restaura. C10‑12 lo prueba en Windows real.
+
+   **Pruebas del diseño aprobado:**
+   - **Unitarias:**
+     - `tests/test_c10_phases.py`: las 9 pruebas deterministas de las fases, incluida la del Job Object, que solo corre en Windows;
+     - `tests/test_c10_autovacuum.py`: las del protocolo, con un sustituto de PostgreSQL que aplica el include solo al recargar;
+     - se mantienen C10‑U y las 18 mutaciones, y se agregan 24 mutaciones nuevas (42 en total), todas detectadas.
+   - **Windows real, PostgreSQL 17.6:**
+     - **C10‑11:** `services stop` durante `repo2` (seguido de `resume`), un arranque externo durante `repo2` y C10 muerto durante `repo2`, cada uno con la recuperación administrativa completa;
+     - **C10‑12:** la suspensión con su valor y su origen, las excepciones antes y después del corte, un archivo que no se puede borrar, el arranque después de una caída y el arranque manual fuera de DistriCom;
+     - C10‑8 ya no usa `ALTER SYSTEM`: se apoya en el protocolo.
+   - **Regresiones:** C9‑A, C9‑B y C6 completas.
+
+   **Riesgos residuales para C7 y C11:**
+   - **Fase de red:** PostgreSQL queda detenido y `operations.lock` libre. Toda herramienta nueva que actúe sobre el servidor (la restauración de prueba de C7, el monitoreo de C8, el cierre de C11) debe consultar `wal_phase.refusal` o tomar `backup.lock`.
+   - **C11 y la interrupción:** un `services stop` interrumpe a C10 y el cierre queda bloqueado para el administrador. C11 no debe reintentar solo ni tratar ese FAIL como un cierre.
+   - **Arranque manual:** C11 debe tratar un arranque fuera de DistriCom como incidente.
+   - **Tiempos sin medir:** la duración real de `repo2` en el enlace del servidor.
+   - **Estado vigente de autovacuum (2026-12-04):**
+     - **implementado y verificado en CI:** la suspensión y la restauración, con valor y origen en PostgreSQL 17.6 (C10‑12, y C10‑8 sin `ALTER SYSTEM`);
+     - **pendiente de medición:** la espera de los workers bajo carga real (tope 120 s; si no terminan, no hay corte y C10 no empieza);
+     - **otras actividades internas** que escriban WAL entre el corte y el apagado (por ejemplo, un checkpoint o una lectura que escriba `FPI_FOR_HINT`) siguen dando FAIL, el lado seguro: se observan en el equipo, sin ampliar la lista;
+     - **validación física pendiente:** todo lo anterior en Windows 11 Pro y el equipo real.
+   - **El supervisor no relee la evidencia:** sigue sin poder leer las copias que lista (riesgo ya anotado).
 
 ### C11. Cierre seguro de jornada
 

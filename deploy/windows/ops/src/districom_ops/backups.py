@@ -134,6 +134,8 @@ def install_tasks(install: Install, config_path: Path) -> list[str]:
         if not (install.repo1 / ".districom-backup-repo").is_file():
             init_repo(install.repo1)
             changes.append("repo1 created on the backup disk")
+        if database.ensure_maintenance_include(install):
+            changes.append(f"{database.CONF}: include of the C10 maintenance file added (inert)")
         if _write_if_changed(install.pg_data / database.ARCHIVE_CONF, archive_settings(install)):
             changes.append(f"{database.ARCHIVE_CONF} written: restart PostgreSQL (services stop and start) to apply")
         if _write_if_changed(install.tasks_settings, settings.to_json()):
