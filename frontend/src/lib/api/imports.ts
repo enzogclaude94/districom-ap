@@ -93,6 +93,8 @@ export interface ImportJobDetail {
   can_confirm: boolean;
   can_decide: boolean;
   can_reprocess: boolean;
+  /** An admin, on a job `processing` for more than 30 minutes: its process died (F1.8). */
+  can_recover?: boolean;
 }
 
 export interface ImportJobItem {
@@ -172,6 +174,7 @@ export interface JobFilters {
 export interface RowFilters {
   status?: ImportRowStatus;
   code?: string;
+  row_id?: number;
   limit: number;
   offset: number;
 }
@@ -203,6 +206,8 @@ export const importsApi = {
       body: decision ? JSON.stringify(decision) : undefined,
     }),
   cancel: (id: number) => apiFetch<ImportJobDetail>(`/imports/${id}/cancel`, { method: "POST" }),
+  reprocess: (id: number) => apiFetch<ImportJobDetail>(`/imports/${id}/reprocess`, { method: "POST" }),
+  recover: (id: number) => apiFetch<ImportJobDetail>(`/imports/${id}/recover`, { method: "POST" }),
   rows: (id: number, filters: RowFilters) => apiFetch<Page<ImportRow>>(`/imports/${id}/rows${query({ ...filters })}`),
   messages: (id: number) => apiFetch<ImportMessage[]>(`/imports/${id}/messages`),
   issues: (id: number) => apiFetch<QualityIssue[]>(`/imports/${id}/issues`),

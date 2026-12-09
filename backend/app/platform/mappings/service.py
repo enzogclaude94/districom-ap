@@ -71,10 +71,15 @@ class Resolution:
 
 
 def source_system_id(db: Session, code: str) -> int:
-    found = db.scalar(select(SourceSystem.id).where(SourceSystem.code == code))
-    if found is None:
-        raise ValueError(f"Unknown source system: {code}")
-    return found
+    """The id of a source system. They are seeded by the migrations and never change, so each session asks once
+    (F1.8: a master import asked it twice per row)."""
+    cache: dict[str, int] = db.info.setdefault("source_system_ids", {})
+    if code not in cache:
+        found = db.scalar(select(SourceSystem.id).where(SourceSystem.code == code))
+        if found is None:
+            raise ValueError(f"Unknown source system: {code}")
+        cache[code] = found
+    return cache[code]
 
 
 def _check_key(key: MappingKey) -> None:
@@ -185,11 +190,12 @@ def observe(
                 "updated_at": func.now(),
             },
         )
-        # xmax is 0 only for a row this statement inserted (PostgreSQL), not for one it updated on conflict.
-        .returning(ExternalEntityMapping.id, literal_column("xmax = 0"))
+        # The whole row comes back as the session's object, refreshed if it was already loaded: no second SELECT
+        # (F1.8). xmax is 0 only for a row this statement inserted (PostgreSQL), not for one it updated on conflict.
+        .returning(ExternalEntityMapping, literal_column("xmax = 0")),
+        execution_options={"populate_existing": True},
     ).one()
-    mapping = db.get_one(ExternalEntityMapping, row[0])
-    db.refresh(mapping)
+    mapping: ExternalEntityMapping = row[0]
     if row[1]:
         _adopt_orphans(db, mapping, (key.entity_type, key.source_system, key.namespace), job_id, user_id)
     return mapping
@@ -200,7 +206,7 @@ def _adopt_orphans(
 ) -> None:
     if not any(fact.adopt is not None for spec in resolvers.registry.specs(kind) for fact in spec.facts):
         return
-    resolution = resolvers.apply(db, kind, mapping, user_id)
+    resolution = resolvers.apply(db, kind, mapping, user_id, created=True)
     if resolution.facts_adopted == 0 and resolution.issues_closed == 0:
         return  # the usual case (the master came first): nothing to audit
     # Ids and counts only, never the code or label.

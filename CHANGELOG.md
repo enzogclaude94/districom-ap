@@ -51,7 +51,21 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). C
   - la recuperabilidad (C7);
   - el cierre de jornada (C11).
 
-### Added — F1.7: Maestros (en revisión)
+### Added — F1.8: Hardening y cierre de Fase 1 (en revisión)
+- **Ningún job queda sin salida.** Un lector o un adaptador que falla al analizar, o un staging que falla a la mitad, deja el job `failed` (`unexpected_error`) sin filas, en vez de `processing` para siempre. Un job que quedó `processing` porque murió el proceso se da por interrumpido desde la pantalla («Dar por interrumpida», admin del módulo, `POST /imports/{id}/recover`) o con `imports recover`, solo después de 30 minutos y con el lock del tipo libre.
+- **Reproceso en la pantalla** («Reprocesar el archivo», admin) y **un solo job abierto por archivo y tipo** (409 `import_file_in_progress`): dos reprocesos pendientes no pueden aplicarse dos veces.
+- **Contrato de reproceso por tipo** documentado y probado (`docs/IMPORTS.md §7.3`): qué se recalcula (lectura, validación, resolución por mappings confirmados de hoy, issues) y qué no (decisiones de personas, historia, otros tipos); una foto de maestro anterior a la última falla sin escribir.
+- **Calidad abre la fila exacta de la importación** (`?fila={row_id}`): la importación muestra «Hoja «X», fila N» resaltada y «Ver toda la importación»; funciona desde una URL directa y al recargar. `GET /imports/{id}/rows?row_id=`.
+- **Matriz de invariantes de Fase 1** con sus tests (`§7.4`), y un test nuevo: una importación posterior respeta cada decisión manual de mappings (confirmada, reasignada, excluida, rechazada).
+- **Concurrencia** (`§7.5`): lock, chequeo de versión, 409 e idempotencia por operación; cuatro tests de carrera nuevos (decisión de superposición AXUM, cierre de un issue, edición de Maestros, flags de un cliente).
+- **Privacidad** (`§9`): auditoría por pantalla y rol; una falla nunca lleva el contenido de una fila al job, a la auditoría ni al log (test nuevo).
+- **Demo reproducible por pipeline:** `commercial demo --email ... [--seed --customers --products]` (`§7.6`, `DATA_MODEL §12`).
+
+### Changed — F1.8
+- **Maestro de clientes más rápido** (medido con el export real de 820 clientes): la primera importación pasa de 11,7 s y 21.179 sentencias a 7,9 s y 12.467; la siguiente foto, de 8,3 s y 15.895 a 5,7 s y 8.823. Los sistemas fuente se leen una vez por sesión, el upsert de un mapping devuelve la fila completa, un mapping recién creado no re‑resuelve hechos que no adoptó, y los issues de cliente abiertos se leen una vez por importación. Los comprobantes leen cada tipo una vez por importación (−25 % de sentencias). Sin migración.
+- F1.7 (Maestros) aprobada y mergeada (PR #96, 2026-11-30).
+
+### Added — F1.7: Maestros (DONE, PR #96)
 - **Pantalla Comercial › Datos › Maestros** (`/comercial/datos/maestros`), un solo módulo con pestañas: Clientes, Productos, Categorías y familias, Zonas (con sus reglas), Vendedores, Listas de precios, Tipos de comprobante y Motivos de no compra. Datos queda con Importaciones, Mapeos, Calidad y Maestros.
   - Viewer y operator leen; un admin edita con los servicios existentes, siempre con motivo. Los errores 409 y 422 quedan en el diálogo.
   - Clientes: búsqueda por nombre o código STORE SYS, filtros por estado, genérico, zona y vendedor vigentes, paginados en el backend; el detalle muestra códigos vinculados (con enlace a Mapeos) e historia de zona y vendedor, sin edición. Un admin solo cambia genérico y activo.

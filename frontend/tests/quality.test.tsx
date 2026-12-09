@@ -254,6 +254,38 @@ describe("Calidad detail", () => {
     );
   });
 
+  it("opens the exact row of an invalid row in its import (F1.8), also from the origin", async () => {
+    mockApi("viewer", {
+      "GET /quality/issues/34": () =>
+        jsonResponse(
+          200,
+          detail({
+            id: 34,
+            fix: "import",
+            mapping_id: null,
+            code: "platform.import.invalid_row",
+            source: {
+              job_id: 12,
+              import_type: "commercial.store_sys.sales_lines",
+              import_label: "STORE SYS · Ventas",
+              row_id: 9001,
+              row_number: 15,
+              sheet: "ventas",
+            },
+          }),
+        ),
+    });
+    renderWithQuery(<QualityDetailView issueId={34} />);
+    expect(await screen.findByRole("link", { name: "Ver la fila en la importación" })).toHaveAttribute(
+      "href",
+      "/comercial/datos/importaciones/12?fila=9001",
+    );
+    expect(screen.getByRole("link", { name: /importación #12, fila 15/ })).toHaveAttribute(
+      "href",
+      "/comercial/datos/importaciones/12?fila=9001",
+    );
+  });
+
   it("links a product without category to that exact product in Maestros, with no editor here", async () => {
     mockApi("operator", {
       "GET /quality/issues/33": () =>

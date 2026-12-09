@@ -207,10 +207,15 @@ def _adopt(db: Session, fact: FactLink, adoption: OrphanAdoption, mapping: Exter
     return cast(CursorResult[Any], db.execute(statement)).rowcount
 
 
-def apply(db: Session, key: KindKey, mapping: ExternalEntityMapping, user_id: int | None) -> ReResolution:
+def apply(
+    db: Session, key: KindKey, mapping: ExternalEntityMapping, user_id: int | None, *, created: bool = False
+) -> ReResolution:
     """Make every fact of this mapping agree with its status, in the caller's (locked) transaction: first the
     orphans of its exact identity take the mapping id, then every fact of the mapping gets its entity (the mapping's
-    when `confirmed`, none otherwise), then the issues whose condition went away are closed."""
+    when `confirmed`, none otherwise), then the issues whose condition went away are closed.
+
+    `created`: the mapping was inserted in this transaction, so the only facts that can point at it are the ones
+    just adopted; a link that adopted none has nothing to update (F1.8: the usual case of a master import)."""
     target = mapping.entity_id if mapping.status == "confirmed" else None
     outcome = ReResolution()
     for fact in _facts(key):
@@ -218,6 +223,8 @@ def apply(db: Session, key: KindKey, mapping: ExternalEntityMapping, user_id: in
             adopted = _adopt(db, fact, fact.adopt, mapping)
             outcome.adopted[fact.kind] = outcome.adopted.get(fact.kind, 0) + adopted
     for fact in _facts(key):
+        if created and not outcome.adopted.get(fact.kind):
+            continue
         statement = (
             update(fact.entity_column.class_)
             .where(fact.mapping_column == mapping.id, fact.entity_column.is_distinct_from(target))

@@ -106,6 +106,7 @@ def _detail(db: Session, user: User, job: ImportJob) -> ImportJobDetail:
         can_reprocess=entry is not None
         and job.status in ("completed", "completed_with_warnings", "failed", "cancelled")
         and has_module_access(user, entry.module_key, "admin"),
+        can_recover=service.can_recover(db, user, job),
     )
 
 
@@ -222,11 +223,14 @@ def list_rows(
     user: CurrentUser,
     status: Annotated[str | None, Query(pattern="^(" + "|".join(ROW_STATUSES) + ")$")] = None,
     code: Annotated[str | None, Query(max_length=80, description="Solo filas con este código de mensaje")] = None,
+    row_id: Annotated[
+        int | None, Query(gt=0, description="Solo esa fila del staging (si es de esta importación)")
+    ] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> ImportRowDetailPage | ImportRowPage:
     job = service.get_job(db, user, job_id)
-    rows, total = service.staged_rows(db, job_id, status, offset, limit, code)
+    rows, total = service.staged_rows(db, job_id, status, offset, limit, code, row_id)
     if _sees_raw_rows(user, job):
         return ImportRowDetailPage(
             items=[
@@ -311,6 +315,16 @@ def confirm(
 @router.post("/{job_id}/cancel", response_model=ImportJobDetail, summary="Descartar el análisis")
 def cancel(job_id: int, db: DbSession, user: CurrentUser) -> ImportJobDetail:
     return _detail(db, user, service.cancel(db, user, job_id))
+
+
+@router.post(
+    "/{job_id}/recover",
+    response_model=ImportJobDetail,
+    summary="Dar por interrumpida una importación trabada",
+    description="Solo admin, y solo si lleva más de 30 minutos en `processing` sin que nadie tenga el lock del tipo.",
+)
+def recover(job_id: int, db: DbSession, user: CurrentUser) -> ImportJobDetail:
+    return _detail(db, user, service.recover_job(db, user, job_id))
 
 
 @router.post("/{job_id}/reprocess", response_model=ImportJobDetail, status_code=201, summary="Reprocesar el archivo")

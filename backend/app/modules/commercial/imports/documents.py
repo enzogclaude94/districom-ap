@@ -289,22 +289,26 @@ class DocumentsAdapter:
 
     def write(self, db: Session, context: ConfirmContext, rows: Sequence[StagedRow]) -> Sequence[RowOutcome]:
         outcomes: list[RowOutcome] = []
+        types: dict[str, DocumentType] = {}  # a file names a handful of types: each is read once (F1.8)
         for row in rows:
             assert row.normalized is not None
-            outcome, document_id = self._write_row(db, context, row.id, row.normalized)
+            outcome, document_id = self._write_row(db, context, row.id, row.normalized, types)
             outcomes.append(RowOutcome(row.id, outcome, "commercial.document", document_id))
         self._flag_changed(db, context)
         return outcomes
 
     def _write_row(
-        self, db: Session, context: ConfirmContext, row_id: int, record: dict[str, Any]
+        self, db: Session, context: ConfirmContext, row_id: int, record: dict[str, Any], types: dict[str, DocumentType]
     ) -> tuple[str, int | None]:
         existing = db.scalars(select(Document).where(Document.document_key == record["document_key"])).first()
         if existing is not None:  # imported by another job after this one was analyzed
             if existing.source_row_hash.hex() != record["hash"]:
                 _changed_issue(db, context.job_id, row_id, existing)
             return "unchanged", existing.id
-        document_type, _ = ensure_document_type(db, record["type_name"], job_id=context.job_id)
+        document_type = types.get(record["type_name"])
+        if document_type is None:
+            document_type, _ = ensure_document_type(db, record["type_name"], job_id=context.job_id)
+            types[record["type_name"]] = document_type
         if document_type.document_class == "UNCLASSIFIED":
             record_issue(
                 db,

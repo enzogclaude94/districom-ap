@@ -34,7 +34,7 @@ const TONE: Partial<Record<ImportRowStatus, "danger" | "warning" | "neutral">> =
  * The file's rows behind the summary: row number, state, its key (a code, never a name or a CUIT) and what the
  * review said about it. The row's cells are never shown here.
  */
-export function ImportRows({ jobId, code }: { jobId: number; code?: string }) {
+export function ImportRows({ jobId, code, rowId }: { jobId: number; code?: string; rowId?: number }) {
   const statusId = useId();
   const [status, setStatus] = useState<ImportRowStatus | "">("");
   const [page, setPage] = useState(0);
@@ -43,7 +43,11 @@ export function ImportRows({ jobId, code }: { jobId: number; code?: string }) {
     setLastCode(code);
     setPage(0);
   }
-  const filters: RowFilters = { status: status || undefined, code, limit: PAGE_SIZE, offset: page * PAGE_SIZE };
+  // One row by its id (F1.8, from Calidad): the row number alone repeats across sheets.
+  const filters: RowFilters =
+    rowId !== undefined
+      ? { row_id: rowId, limit: 1, offset: 0 }
+      : { status: status || undefined, code, limit: PAGE_SIZE, offset: page * PAGE_SIZE };
   const rows = useQuery({
     queryKey: [...importsQueryKey, "job", jobId, "rows", filters],
     queryFn: () => importsApi.rows(jobId, filters),
@@ -53,7 +57,12 @@ export function ImportRows({ jobId, code }: { jobId: number; code?: string }) {
 
   return (
     <div className="space-y-3">
-      <div className="w-full space-y-1.5 sm:w-72">
+      {rowId !== undefined && items[0] && (
+        <p className="text-sm font-medium">
+          Hoja «{items[0].sheet}», fila {items[0].row_number}
+        </p>
+      )}
+      <div className={rowId !== undefined ? "hidden" : "w-full space-y-1.5 sm:w-72"}>
         <Label htmlFor={statusId}>Filas</Label>
         <select
           id={statusId}
@@ -76,7 +85,9 @@ export function ImportRows({ jobId, code }: { jobId: number; code?: string }) {
       ) : rows.isError ? (
         <ErrorState error={rows.error} onRetry={() => void rows.refetch()} />
       ) : items.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No hay filas para mostrar con este filtro.</p>
+        <p className="text-sm text-muted-foreground">
+          {rowId !== undefined ? "Esa fila no es de esta importación." : "No hay filas para mostrar con este filtro."}
+        </p>
       ) : (
         <>
           <Table stacked>
@@ -90,7 +101,11 @@ export function ImportRows({ jobId, code }: { jobId: number; code?: string }) {
             </TableHeader>
             <TableBody>
               {items.map((row) => (
-                <TableRow key={row.id}>
+                <TableRow
+                  key={row.id}
+                  aria-current={row.id === rowId ? "true" : undefined}
+                  className={row.id === rowId ? "bg-warning-soft" : undefined}
+                >
                   <TableCell data-label="Fila" className="tabular-nums">
                     {row.row_number}
                   </TableCell>
