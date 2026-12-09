@@ -37,13 +37,14 @@ from app.platform.audit.service import record_event
 from app.platform.auth.access import has_module_access
 from app.platform.auth.models import User
 from app.platform.imports.formats import UnsupportedFormatError, detect_format, extension_format
-from app.platform.imports.models import COMPLETED_STATUSES, ImportFile, ImportJob, ImportRow
+from app.platform.imports.models import COMPLETED_STATUSES, OPEN_STATUSES, ImportFile, ImportJob, ImportRow
 from app.platform.imports.readers import read_workbook
 from app.platform.imports.registry import (
     DECISIONS,
     DETECTION_THRESHOLD,
     ROW_OUTCOMES,
     SCOPES,
+    Analysis,
     AnalyzeContext,
     ConfirmationBlockedError,
     ConfirmContext,
@@ -200,6 +201,21 @@ def reprocess(db: Session, user: User, settings: Settings, job_id: int) -> Impor
     entry = _require_type(user, original.import_type, "admin")
     if original.status not in (*COMPLETED_STATUSES, "failed", "cancelled"):
         raise AppError(409, "import_job_not_final", "Solo se reprocesa una importación terminada.")
+    # One open job per file and type: two reprocesses waiting together would both apply it (F1.8).
+    open_job = db.scalar(
+        select(ImportJob.id).where(
+            ImportJob.file_id == original.file_id,
+            ImportJob.import_type == original.import_type,
+            ImportJob.status.in_(OPEN_STATUSES),
+        )
+    )
+    if open_job is not None:
+        raise AppError(
+            409,
+            "import_file_in_progress",
+            "Ese archivo ya tiene una importación sin terminar. Confirmala o descartala antes de reprocesar.",
+            {"import_job_id": open_job},
+        )
     job = ImportJob(
         status="processing",
         file_id=original.file_id,
@@ -240,6 +256,10 @@ def _detect_and_analyze(
         workbook = read_workbook(path, detected.format)
     except UnsupportedFormatError as exc:
         return _fail(db, job, exc.reason, exc.message)
+    except Exception:  # a reader bug never leaves the job `processing` (F1.8: no zombie jobs)
+        db.rollback()
+        logger.exception("import_read_failed", extra={"import_job_id": job_id})
+        return _fail(db, db.get_one(ImportJob, job_id), "unexpected_error", "Error inesperado al leer el archivo.")
     metadata: dict[str, Any] = {
         "declared": (job.job_metadata or {}).get("declared") or Declared().as_json(),
         "reader": dict(workbook.metadata),
@@ -315,7 +335,15 @@ def _analyze(db: Session, job: ImportJob, entry: RegisteredType, workbook: Workb
         logger.exception("import_analyze_failed", extra={"import_job_id": job_id, "import_type": entry.spec.key})
         return _fail(db, db.get_one(ImportJob, job_id), "unexpected_error", "Error inesperado al analizar el archivo.")
     db.rollback()  # ends the read-only transaction; the adapter could not have written anything
+    try:
+        return _stage(db, job_id, analysis)
+    except Exception:  # the staging is one transaction: a failure leaves no row behind and the job fails
+        db.rollback()
+        logger.exception("import_stage_failed", extra={"import_job_id": job_id, "import_type": entry.spec.key})
+        return _fail(db, db.get_one(ImportJob, job_id), "unexpected_error", "Error inesperado al analizar el archivo.")
 
+
+def _stage(db: Session, job_id: int, analysis: Analysis) -> ImportJob:
     job = db.get_one(ImportJob, job_id)
     statuses: Counter[str] = Counter()
     severities: Counter[str] = Counter()
@@ -692,6 +720,58 @@ def cancel(db: Session, user: User, job_id: int) -> ImportJob:
     return job
 
 
+def is_stale(job: ImportJob, now: Any) -> bool:
+    """A `processing` job nobody touched for `RECOVER_AFTER`: its process probably died (see `recover`)."""
+    return job.status == "processing" and job.updated_at is not None and job.updated_at < now - RECOVER_AFTER
+
+
+def can_recover(db: Session, user: User, job: ImportJob) -> bool:
+    if not is_stale(job, db.scalar(select(func.now()))):
+        return False
+    if job.import_type is None:
+        return user.role == "admin"
+    entry = registry.get(job.import_type)
+    return entry is not None and has_module_access(user, entry.module_key, "admin")
+
+
+def recover_job(db: Session, user: User, job_id: int) -> ImportJob:
+    """`imports recover` for one job, from the screen (F1.8): an admin of the type's module marks a stale
+    `processing` job `failed` (`interrupted`), so no job is left without a way out. Refused while the job is fresh
+    or its type's lock is held: a confirmation that is still running is never failed."""
+    job = db.scalars(select(ImportJob).where(ImportJob.id == job_id).with_for_update()).first()
+    if job is None or not can_view(user, job):
+        raise AppError(404, "import_job_not_found", "Esa importación no existe.")
+    if job.import_type is None:
+        if user.role != "admin":
+            raise AppError(403, "forbidden", "No tenés permisos para esta acción.")
+    else:
+        entry = _require_type(user, job.import_type, "viewer")
+        if not has_module_access(user, entry.module_key, "admin"):
+            raise AppError(403, "forbidden", "Solo un administrador puede dar por interrumpida una importación.")
+    if not is_stale(job, db.scalar(select(func.now()))):
+        raise AppError(
+            409,
+            "import_job_not_interrupted",
+            "Esa importación no está trabada: solo se da por interrumpida si lleva más de 30 minutos procesándose.",
+            {"status": job.status},
+        )
+    if job.import_type is not None and not db.scalar(
+        text("SELECT pg_try_advisory_xact_lock(:ns, hashtext(:key))"), {"ns": LOCK_NAMESPACE, "key": job.import_type}
+    ):
+        raise AppError(
+            409, "import_in_progress", "Hay otra importación del mismo tipo confirmándose. Probá de nuevo en un rato."
+        )
+    record_event(
+        db,
+        "platform.import.recovered",
+        user_id=user.id,
+        entity_type="import_job",
+        entity_id=str(job.id),
+        payload={"import_type": job.import_type},
+    )
+    return _fail(db, job, "interrupted", "La importación se interrumpió antes de terminar; no se escribió nada.")
+
+
 def recover(db: Session, older_than: timedelta = RECOVER_AFTER) -> list[int]:
     """`processing` jobs left by a process that died (docs/IMPORTS.md §7) → `failed` (`interrupted`). A job is only
     touched when nothing holds its type's lock, so a confirmation that is still running is never failed; since it
@@ -727,9 +807,19 @@ def stored_file_path(settings: Settings, file: ImportFile) -> Path:
 
 
 def staged_rows(
-    db: Session, job_id: int, status: str | None, offset: int, limit: int, code: str | None = None
+    db: Session,
+    job_id: int,
+    status: str | None,
+    offset: int,
+    limit: int,
+    code: str | None = None,
+    row_id: int | None = None,
 ) -> tuple[Sequence[ImportRow], int]:
+    """A page of the job's staged rows. `row_id` finds one row by its identity, always within this job (F1.8: the
+    row a Calidad issue points at; the row number alone repeats across sheets)."""
     query = select(ImportRow).where(ImportRow.job_id == job_id)
+    if row_id is not None:
+        query = query.where(ImportRow.id == row_id)
     if status is not None:
         query = query.where(ImportRow.status == status)
     if code is not None:
