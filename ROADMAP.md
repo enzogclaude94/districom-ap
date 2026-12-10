@@ -2,6 +2,7 @@
 
 > v0.4 · 2026-10-04. v0.4: carril **Rendiciones** (ADR 007); PL‑1 en DONE; empleados y roles por módulo adelantados a R0.
 > v0.5 · 2026-10-30: Fase 1 de Comercial **IN_PROGRESS** con diseño F1.0 aprobado (ADR 014) y subfases F1.0–F1.8.
+> v0.6 · 2026-12-09: Fase 1 de Comercial **DONE** (F1.8 aprobada y mergeada, PR #99; los 16 puntos de su Definition of Done en PASS). Fase 2 sin autorizar.
 > Estados: `PLANNED`, `PREPARATION` (análisis previo, sin implementación), `IN_PROGRESS`, `BLOCKED`, `DONE`.
 > Una fase es `DONE` solo si cumple la Definition of Done de fase (`CLAUDE.md §7`) y todos sus criterios críticos están en PASS.
 
@@ -13,7 +14,7 @@ DistriCom es una plataforma modular (ADR 006). Este roadmap tiene tres carriles:
 |---|---|---|---|
 | PL‑1 | Preparación modular (P0‑1 … P0‑7 de la revisión del 2026-10-03) | **DONE** (PR #3, mergeado el 2026-10-04) | Fase 0 |
 | PL‑2a | Empleados: `employees` + `employee_functions` con alta manual y registro de funciones por módulo | **DONE** (R0, ADR 007) | PL‑1 |
-| PL‑2b | Framework de importación (jobs, archivos, lectores CSV/XLSX/XLS, staging), `external_entity_mappings`, `data_quality_issues` e identidad `customers` | IN_PROGRESS (framework y `data_quality_issues` DONE en F1.1b, PR #69; mappings y `customers` en F1.2, en revisión) | PL‑2a |
+| PL‑2b | Framework de importación (jobs, archivos, lectores CSV/XLSX/XLS, staging), `external_entity_mappings`, `data_quality_issues` e identidad `customers` | **DONE** (framework y `data_quality_issues` en F1.1b, PR #69; mappings y `customers` en F1.2, PR #71; revisión de mappings F1.5 y calidad F1.6) | PL‑2a |
 | PL‑3 | Roles por módulo (`user_module_roles`, `viewer < operator < admin`) y selector de módulos | **DONE** (R0) | PL‑1 |
 | PL‑4 | Pantalla de gestión de usuarios | PLANNED (mientras tanto, CLI) | PL‑3 |
 
@@ -22,7 +23,7 @@ DistriCom es una plataforma modular (ADR 006). Este roadmap tiene tres carriles:
 | Fase | Nombre | Estado | Depende de |
 |---|---|---|---|
 | 0 | Fundación y arquitectura | **DONE** (aprobada y mergeada el 2026-10-02, PR #1) | — |
-| 1 | Importación y maestros | **IN_PROGRESS** (F1.0–F1.6 DONE; F1.7 maestros en revisión) | 0 · PL‑1 · PL‑2a |
+| 1 | Importación y maestros | **DONE** (F1.0–F1.8, cerrada 2026-12-09 con PR #99) | 0 · PL‑1 · PL‑2a |
 | 2 | Dashboard general | PLANNED | 1 |
 | 3 | Rutas y preventistas | PLANNED | 2 |
 | 4 | Cliente 360° y estados | PLANNED | 1 (puede ir en paralelo con 3) |
@@ -92,7 +93,7 @@ Cada etapa termina con un informe y la aprobación de Enzo. Despliegue, red, bac
 | F1.5 | Revisión manual de mappings (ambiguos, confirmación en lote, reasignación con motivo, re‑resolución) + pantalla Mapeos (`docs/IMPORTS.md §6.4`, migración 0039) | DONE (PR #88, mergeado 2026-11-19) | F1.4 |
 | F1.6 | Calidad de datos completa (auditoría del ciclo de vida de cada código, cierres automáticos que faltaban, decisiones manuales con nota y auditoría) + pantalla Calidad (`docs/IMPORTS.md §7.1`, sin migración) | DONE (PR #91, 2026-11-26) | F1.5 |
 | F1.7 | Maestros: Comercial › Datos › Maestros (clientes, productos, categorías y familias, zonas y reglas, vendedores, listas de precios, tipos de comprobante, motivos de no compra) sobre los servicios existentes, edición de admin con motivo y control de versión (409), enlaces desde Calidad, sin migración (`docs/IMPORTS.md §7.2`) | DONE (PR #96, mergeado 2026-11-30) | F1.6 |
-| F1.8 | Hardening y cierre de Fase 1: contrato de reproceso, recuperación de jobs (pantalla y CLI), deep‑link de Calidad a la fila exacta de la importación, matriz de invariantes, auditoría de privacidad y concurrencia, performance medida con datos reales y volumen sintético, generador de demo por pipeline con semilla fija (`commercial demo`), limpieza y documentación final, sin migración (`docs/IMPORTS.md §7.3–§7.6`) | IN_PROGRESS (en revisión) | F1.7 |
+| F1.8 | Hardening y cierre de Fase 1: contrato de reproceso, recuperación de jobs (pantalla y CLI), deep‑link de Calidad a la fila exacta de la importación, matriz de invariantes, auditoría de privacidad y concurrencia, performance medida con datos reales y volumen sintético, generador de demo por pipeline con semilla fija (`commercial demo`), limpieza y documentación final, sin migración (`docs/IMPORTS.md §7.3–§7.6`) | **DONE** (PR #99, mergeado 2026-12-09) | F1.7 |
 
 **Riesgo de rendimiento de F1.3b, medido y resuelto:** confirmar las 7414 líneas del export real de octubre tardaba 206 s por HTTP (escritura cuadrática de los resultados por fila en la plataforma). Con el `UPDATE` masivo tarda 4,7 s a través del proxy de Next.js, y subir y analizar 2,9 s. Sigue siendo un pedido síncrono, sin colas ni workers. Detalle en `docs/IMPORTS.md §8`.
 

@@ -4,7 +4,13 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). C
 
 ## [Unreleased]
 
-### Added — F1.8: Hardening y cierre de Fase 1 (en revisión)
+### Fase 1 de Inteligencia Comercial — DONE (2026-12-09)
+- F1.8 aprobada y mergeada (PR #99); con ella la Fase 1 (Importación y maestros) queda cerrada: los 16 puntos de su Definition of Done en PASS, CI 13/13. La Fase 2 espera autorización.
+
+### Fixed — Rendiciones: tests de préstamos sin fecha calendario (PR #100)
+- Los tests de préstamos de R8 fijaban la primera cuota en 30/11/2026 y daban el préstamo «hoy»; desde el 1/12 `due_before_loan` los rechazaba (19 tests rojos en `main`). Las fechas salen ahora de hoy, del préstamo o de la cuota que se posterga. Solo tests: sin cambios de código, reglas ni migraciones.
+
+### Added — F1.8: Hardening y cierre de Fase 1 (DONE, PR #99)
 - **Ningún job queda sin salida.** Un lector o un adaptador que falla al analizar, o un staging que falla a la mitad, deja el job `failed` (`unexpected_error`) sin filas, en vez de `processing` para siempre. Un job que quedó `processing` porque murió el proceso se da por interrumpido desde la pantalla («Dar por interrumpida», admin del módulo, `POST /imports/{id}/recover`) o con `imports recover`, solo después de 30 minutos y con el lock del tipo libre.
 - **Reproceso en la pantalla** («Reprocesar el archivo», admin) y **un solo job abierto por archivo y tipo** (409 `import_file_in_progress`): dos reprocesos pendientes no pueden aplicarse dos veces.
 - **Contrato de reproceso por tipo** documentado y probado (`docs/IMPORTS.md §7.3`): qué se recalcula (lectura, validación, resolución por mappings confirmados de hoy, issues) y qué no (decisiones de personas, historia, otros tipos); una foto de maestro anterior a la última falla sin escribir.
