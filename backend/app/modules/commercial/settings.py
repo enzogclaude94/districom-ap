@@ -42,7 +42,7 @@ SETTINGS = SettingsScope(
         ),
         SettingSpec(
             "quality_thresholds",
-            {"ok": "0.98", "warning": "0.90"},
+            {"ok": 0.98, "warning": 0.90},
             "Umbrales de calidad de datos",
             "Cobertura ≥ ok: confiable; entre warning y ok: con advertencia; < warning: no confiable (METRICS.md "
             "§2.4, decisión D10 de F2.0).",
