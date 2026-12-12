@@ -71,11 +71,12 @@ def test_invalid_periods(preset: str, start: date | None, end: date | None) -> N
 def test_variation_rules() -> None:
     spec = registry.get("money.net_sales")
     assert spec is not None
-    assert _variation(spec, Decimal(150), Decimal(100), True, True) == (Decimal("0.5000"), Decimal(50), None)
-    assert _variation(spec, Decimal(0), Decimal(0), True, True) == (Decimal(0), Decimal(0), None)
-    assert _variation(spec, Decimal(10), Decimal(0), True, True) == (None, Decimal(10), "sin base de comparación")
-    assert _variation(spec, Decimal(10), None, False, True) == (None, None, "sin historia")
-    assert _variation(spec, Decimal(10), None, False, False) == (None, None, None)
+    assert _variation(spec, Decimal(150), Decimal(100), None, True) == (Decimal("0.5000"), Decimal(50), None)
+    assert _variation(spec, Decimal(0), Decimal(0), None, True) == (Decimal(0), Decimal(0), None)
+    assert _variation(spec, Decimal(10), Decimal(0), None, True) == (None, Decimal(10), "sin base de comparación")
+    assert _variation(spec, Decimal(10), None, "sin historia", True) == (None, None, "sin historia")
+    assert _variation(spec, Decimal(10), None, "comparación incompleta", True) == (None, None, "comparación incompleta")
+    assert _variation(spec, Decimal(10), None, None, False) == (None, None, None)
 
 
 def test_buckets_are_clipped_to_the_period() -> None:

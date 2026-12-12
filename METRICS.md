@@ -58,14 +58,25 @@ Inicio de semana: `platform.week_start` (default lunes). `compare=false` omite l
   - `previous = 0` y `current = 0` → `0`.
   - `previous = 0` y `current ≠ 0` → `null`, con etiqueta «sin base de comparación». Nunca infinito.
   - Las métricas que son proporciones leen `variation_abs` como variación en **puntos**.
-- **Sin historia:** si el período de comparación empieza antes del primer día con datos de la fuente, `previous` y la variación son `null` con etiqueta «sin historia» (D11: historia mínima automática por fuente). `commercial.history_start_date` queda sin uso en F2.1.
+- **Regla estricta de comparación** (Enzo, 2026-12-12): nunca se compara contra un período parcialmente cargado.
+
+  | Período de comparación | `previous`, `variation_pct`, `variation_abs` | `variation_label` |
+  |---|---|---|
+  | Empieza antes del primer día con datos de la fuente (D11: historia automática por fuente) | `null` | «sin historia» |
+  | Dentro de la historia, con uno o más días esperados sin carga (§2.3) | `null` | «comparación incompleta» |
+  | Todos sus días esperados cargados | calculados | `null` (o «sin base de comparación») |
+
+  La misma etiqueta va en `comparison_label` del período. La comparación no cambia la confiabilidad del valor actual. La serie del período anterior sigue mostrando sus puntos y sus `missing_days`, para trazabilidad.
+- **Período actual incompleto:** el valor actual se muestra igual, con su estado `WARNING` o `UNRELIABLE` (§2.4).
+- **Cero real:** un período con todos sus días esperados cargados y sin ventas vale 0, con estado `OK`, y se compara normalmente: no se confunde con falta de datos.
+- `commercial.history_start_date` queda sin uso en F2.1.
 
 ### 2.3 Días cargados (D12, provisorio)
 - Los comprobantes de STORE SYS no declaran período: un día está **cargado** si tiene al menos un comprobante de cualquier tipo.
 - Días esperados = días del período hasta hoy cuyo día de semana está en `commercial.business_weekdays` (default lunes a sábado).
 - Un día esperado sin carga es un **día faltante**: baja la confiabilidad de todas las métricas de la fuente, la serie lo muestra sin valor (`value = null`, `missing_days`) y **nunca se interpreta como venta cero**.
 - La respuesta informa por fuente `first_day`, `data_through` (último día con datos), días esperados, cargados y faltantes.
-- Limitación explícita: un feriado sin actividad se ve como día faltante.
+- Limitación explícita: un feriado sin comprobantes aparece como día faltante y genera advertencia; nunca se interpreta como venta cero. Los días esperados son configurables (`commercial.business_weekdays`).
 
 ### 2.4 Confiabilidad (D10)
 Cada métrica devuelve `quality.status` ∈ `OK` / `WARNING` / `UNRELIABLE` y las razones (`code`, `message`, `value`). Umbrales de cobertura en `commercial.quality_thresholds`:
@@ -83,7 +94,6 @@ Señales de la fuente comprobantes, que afectan a todas las métricas de dinero:
 | `missing_days` | Cobertura de días = cargados / esperados con los umbrales; **cualquier día faltante → al menos `WARNING`**. |
 | `unclassified_documents` | Hay comprobantes `UNCLASSIFIED` en el período → al menos `WARNING`, **aunque su neto sea 0**. |
 | `unclassified_net` | Neto sin clasificar > 0 → al menos `WARNING`; además su peso (`unclassified_net / (Σ neto de los tipos +1 del universo + unclassified_net)`) entra en los umbrales como cobertura `1 − peso`. |
-| `comparison_missing_days` | El período de comparación tiene días faltantes → al menos `WARNING`. |
 
 El estado es el peor de sus razones. Un estado `UNRELIABLE` se muestra atenuado y sin ranking.
 

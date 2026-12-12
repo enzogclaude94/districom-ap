@@ -321,13 +321,76 @@ def test_factura_without_letter_stays_outside_and_is_a_warning_even_with_net_zer
 # --- comparison, history and missing days -----------------------------------------------------------------------------
 
 
-def test_comparison_with_history_and_without_it(db: Session, world: User) -> None:
+def test_a_complete_comparison_has_previous_and_variation(sign_in, db: Session, world: User) -> None:  # type: ignore[no-untyped-def]
     found = metrics(db, tuple(EXPECTED_VARIATION), DAY, DAY)
     for metric_id, (previous, pct) in EXPECTED_VARIATION.items():
         assert (found[metric_id].previous, found[metric_id].variation_pct) == (previous, pct), metric_id
+        assert found[metric_id].variation_label is None
+    assert found["money.net_sales"].variation_abs == Decimal("850.00")
+    period = sign_in("viewer").get(f"{API}/periods/resolve", params=query(DAY, DAY)).json()
+    assert period["comparison_label"] is None
+
+
+def test_a_comparison_before_the_first_loaded_day_has_no_history(db: Session, world: User) -> None:
     # PREVIOUS_DAY is the first day loaded: the day before it is outside the history (D11), never a zero.
     first = metrics(db, ("money.net_sales",), PREVIOUS_DAY, PREVIOUS_DAY)["money.net_sales"]
-    assert (first.previous, first.variation_pct, first.variation_label) == (None, None, "sin historia")
+    assert (first.value, first.previous, first.variation_pct, first.variation_abs, first.variation_label) == (
+        Decimal("1000.00"),
+        None,
+        None,
+        None,
+        "sin historia",
+    )
+
+
+def test_a_comparison_with_a_missing_day_is_incomplete_never_compared(  # type: ignore[no-untyped-def]
+    sign_in, db: Session, world: User
+) -> None:
+    # Tuesday has a sale, Wednesday nothing: [Tue, Wed] is inside the history but missing a day.
+    tuesday = PREVIOUS_DAY - timedelta(days=2)
+    load(db, world, (("FACTURA A 0003-00000011", 1, Decimal("700.00"), Decimal("847.00"), tuesday),))
+    found = metrics(db, MONEY, PREVIOUS_DAY, DAY)
+    for metric_id in MONEY:
+        m = found[metric_id]
+        assert (m.previous, m.variation_pct, m.variation_abs, m.variation_label) == (
+            None,
+            None,
+            None,
+            "comparación incompleta",
+        ), metric_id
+    assert found["money.net_sales"].value == Decimal("2850.00")  # the current period is complete: its value stands
+    viewer = sign_in("viewer")
+    params = query(PREVIOUS_DAY, DAY)
+    assert viewer.get(f"{API}/periods/resolve", params=params).json()["comparison_label"] == "comparación incompleta"
+    [api] = viewer.get(f"{API}/metrics", params={**params, "ids": "money.net_sales"}).json()["metrics"]
+    assert (api["previous"], api["variation_pct"], api["variation_abs"], api["variation_label"]) == (
+        None,
+        None,
+        None,
+        "comparación incompleta",
+    )
+    # The comparison series still shows its points and the missing day, for traceability.
+    series = viewer.get(f"{API}/series", params={**params, "metric_id": "money.net_sales"}).json()
+    assert [(p["value"], p["missing_days"]) for p in series["comparison_points"]] == [("700.00", 0), (None, 1)]
+
+
+def test_a_real_zero_in_a_loaded_period_is_zero_not_missing_data(db: Session, world: User) -> None:
+    # Saturday has a receipt and nothing sold: loaded, so its net is a real 0, reliable, and comparable.
+    saturday = DAY + timedelta(days=1)
+    load(db, world, (("RECIBOS X 0002-00000012", 1, Decimal("0"), Decimal("500.00"), saturday),))
+    found = metrics(db, (*MONEY, "quality.documents_days_loaded"), saturday, saturday)
+    net = found["money.net_sales"]
+    assert (net.value, net.previous, net.variation_pct, net.variation_label) == (
+        Decimal("0.00"),
+        Decimal("1850.00"),
+        Decimal("-1.0000"),
+        None,
+    )
+    assert net.quality is not None
+    assert (net.quality.status, net.quality.reasons) == ("OK", [])
+    assert found["money.invoice_count"].value == 0
+    assert found["money.avg_ticket"].value is None  # no ticket to average: undefined, not a missing day
+    assert found["quality.documents_days_loaded"].value == Decimal("1.0000")
 
 
 def test_a_day_without_documents_is_missing_never_zero(sign_in, db: Session, world: User) -> None:  # type: ignore[no-untyped-def]
@@ -336,6 +399,7 @@ def test_a_day_without_documents_is_missing_never_zero(sign_in, db: Session, wor
     days = found["quality.documents_days_loaded"]
     assert (days.value, days.numerator, days.denominator) == (Decimal("0.6667"), 2, 3)
     net = found["money.net_sales"]
+    assert net.value == Decimal("2850.00")  # the current value is kept, with its reliability
     assert net.quality is not None
     assert net.quality.status == "UNRELIABLE"
     assert "missing_days" in {r.code for r in net.quality.reasons}

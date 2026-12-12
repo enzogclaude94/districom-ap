@@ -28,14 +28,6 @@ def days(coverage: Coverage, thresholds: Thresholds) -> list[Reason]:
     return [Reason("missing_days", status, message, count)]
 
 
-def comparison_days(comparison: Coverage | None) -> list[Reason]:
-    if comparison is None or not comparison.missing_days:
-        return []
-    count = len(comparison.missing_days)
-    message = f"El período de comparación tiene {count} días hábiles sin comprobantes cargados."
-    return [Reason("comparison_missing_days", "WARNING", message, count)]
-
-
 def unclassified_documents(totals: DocumentTotals) -> list[Reason]:
     if totals.unclassified_documents == 0:
         return []
@@ -68,10 +60,10 @@ def unclassified_net(totals: DocumentTotals, thresholds: Thresholds) -> list[Rea
 
 
 def money(totals: DocumentTotals, coverage: Coverage, comparison: Coverage | None, th: Thresholds) -> list[Reason]:
-    """Every signal of the documents source: what any money metric is judged on."""
+    """Every signal of the documents source: what any money metric is judged on. The comparison does not lower it: an
+    incomplete comparison period is not compared at all ("comparación incompleta")."""
     return [
         *days(coverage, th),
         *unclassified_documents(totals),
         *unclassified_net(totals, th),
-        *comparison_days(comparison),
     ]

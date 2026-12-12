@@ -7,7 +7,7 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). C
 ### Added — F2.1: Núcleo analítico y métricas de dinero (IN_PROGRESS)
 - **`METRICS.md` v0.2**, reconciliada con el modelo real de Fase 1 y con las decisiones D1–D16 de F2.0. El dinero sale solo de comprobantes y el volumen solo de líneas de venta, sin cruzarlos fila a fila. Cubre:
   - días cargados por fuente: un día sin carga nunca es venta cero;
-  - historia automática por fuente («sin historia»);
+  - historia automática por fuente («sin historia») y regla estricta de comparación: con un día faltante en el período anterior no hay `previous` ni variación («comparación incompleta»);
   - confiabilidad `OK` / `WARNING` / `UNRELIABLE` con umbrales 98 % / 90 %;
   - filtros `NOT_APPLICABLE`.
   - Las definiciones v0.1 sin fuente o de fases posteriores quedan como especificación futura, con su clase A/B/C/D.

@@ -28,6 +28,7 @@ from app.modules.commercial.analytics.schemas import (
 )
 
 NO_HISTORY = "sin historia"
+INCOMPLETE = "comparación incompleta"
 NO_BASE = "sin base de comparación"
 PCT = Decimal("0.0001")
 MAX_METRICS = 20
@@ -44,11 +45,22 @@ class SourceData:
     comparison_coverage: Coverage | None
     history: bool  # the comparison period is within the source's history
 
+    @property
+    def comparison_complete(self) -> bool:
+        """Every expected day of the comparison period has data (strict rule, Enzo 2026-12-12): a partially loaded
+        period is never compared against."""
+        return self.history and self.comparison_coverage is not None and not self.comparison_coverage.missing_days
+
+    def comparison_label(self) -> str | None:
+        if not self.history:
+            return NO_HISTORY
+        return None if self.comparison_complete else INCOMPLETE
+
     def totals(self) -> DocumentTotals:
         return documents.total(self.days.values())
 
     def comparison_totals(self) -> DocumentTotals | None:
-        if self.comparison_days is None or not self.history:
+        if self.comparison_days is None or not self.comparison_complete:
             return None
         return documents.total(self.comparison_days.values())
 
@@ -116,7 +128,7 @@ def period_out(ctx: Context) -> PeriodOut:
         week_start=ctx.week_start,
         period=_range(ctx.resolved.period),
         comparison=_range(comparison) if comparison else None,
-        comparison_label=NO_HISTORY if comparison is not None and not ctx.documents.history else None,
+        comparison_label=ctx.documents.comparison_label() if comparison is not None else None,
         sources=[
             SourceOut(
                 source=c.source,
@@ -132,14 +144,14 @@ def period_out(ctx: Context) -> PeriodOut:
 
 
 def _variation(
-    spec: MetricSpec, current: Number | None, previous: Number | None, history: bool, compared: bool
+    spec: MetricSpec, current: Number | None, previous: Number | None, unavailable: str | None, compared: bool
 ) -> tuple[Decimal | None, Number | None, str | None]:
     """METRICS.md §2.2: pct = (current - previous) / previous; 0/0 → 0; x/0 → null "sin base de comparación"; a
     ratio also reports its change in points (variation_abs)."""
     if not compared:
         return None, None, None
-    if not history:
-        return None, None, NO_HISTORY
+    if unavailable is not None:  # "sin historia" or "comparación incompleta": no previous, no variation
+        return None, None, unavailable
     if current is None or previous is None:
         return None, None, None
     absolute: Number = current - previous
@@ -180,7 +192,10 @@ def evaluate(ctx: Context, spec: MetricSpec) -> MetricValueOut:
     comparison_totals = data.comparison_totals()
     if comparison_totals is not None and data.comparison_coverage is not None:
         previous = spec.compute(comparison_totals, data.comparison_coverage).value
-    pct, absolute, label = _variation(spec, numbers.value, previous, data.history, ctx.resolved.comparison is not None)
+    compared = ctx.resolved.comparison is not None
+    pct, absolute, label = _variation(
+        spec, numbers.value, previous, data.comparison_label() if compared else None, compared
+    )
     assessment = Assessment()
     for found in spec.assess(Signals(totals, data.coverage, data.comparison_coverage, ctx.thresholds)):
         assessment.add(found)
