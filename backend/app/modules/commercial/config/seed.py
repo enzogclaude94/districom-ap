@@ -26,6 +26,7 @@ from app.platform.mappings.service import source_system_id
 from app.platform.settings.models import AppSetting
 
 CONFIRMED = "Confirmado por Enzo (F1.2, 2026-11-03)"
+UNCLASSIFIED_NOTE = "Sin clasificar hasta confirmación de Enzo"
 
 # The list the STORE SYS articles master's `precio` feeds (docs/IMPORTS.md §3.5). STORE SYS does not declare it; Enzo
 # confirmed it (2026-11-05) from the real October sales export with amounts. Kept as an audited setting, never code.
@@ -66,10 +67,17 @@ DOCUMENT_TYPES = (
     ("RETIRO PR.", "INTERNAL_MOVEMENT", 0, False),
     ("RECIBOS X", "RECEIPT", 0, False),
     ("VALE PERSONAL V", "EMPLOYEE_VOUCHER", 0, False),
-    # Outside the universe until Enzo says otherwise (FACTURA without letter: punto de venta 0000).
-    ("COMP. INTERNO X", "UNCLASSIFIED", 0, False),
+    # A counter ticket to Consumidor Final (Enzo, 2026-12-12, D1 of F2.0): a real sale despite its name.
+    ("COMP. INTERNO X", "INVOICE", 1, True),
+    # Outside the universe until Enzo says otherwise (FACTURA without letter: punto de venta 0000; D2 of F2.0).
     ("FACTURA", "UNCLASSIFIED", 0, False),
 )
+
+# Why each classified type is what it is, kept in its `notes` (the seed never changes an existing row: a database where
+# a type already exists is reclassified by an admin in Maestros > Comprobantes, with a reason and an audit event).
+DOCUMENT_TYPE_NOTES = {
+    "COMP. INTERNO X": "Confirmado por Enzo (F2.0, 2026-12-12): ticket de mostrador a Consumidor Final",
+}
 
 # (code, name, default_product_kind, default_analytics_eligible, sort_order). A product of an eligible category can
 # still be marked not eligible by hand (logistic or non-commercial articles) without excluding its whole rubro.
@@ -173,7 +181,7 @@ def seed_config(db: Session) -> SeedResult:
                     sign=sign,
                     commercial_universe=universe,
                     decided_at=func.now() if classified else None,
-                    notes=CONFIRMED if classified else "Sin clasificar hasta confirmación de Enzo",
+                    notes=DOCUMENT_TYPE_NOTES.get(name, CONFIRMED) if classified else UNCLASSIFIED_NOTE,
                 )
             )
             result.document_types += 1

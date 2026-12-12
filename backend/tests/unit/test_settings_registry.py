@@ -22,7 +22,7 @@ def test_registering_a_scope_twice_replaces_it() -> None:
 
 
 def test_commercial_parameters_match_metrics_defaults() -> None:
-    """METRICS.md §6 defaults, now owned by the commercial module."""
+    """METRICS.md §7 defaults, now owned by the commercial module."""
     defaults = {spec.key: spec.default for spec in COMMERCIAL.specs}
     # Not a metric parameter: the list of the articles master's `precio` (docs/IMPORTS.md §3.5), unset by default.
     assert defaults.pop("store_sys_articles_price_list") is None
@@ -43,4 +43,6 @@ def test_commercial_parameters_match_metrics_defaults() -> None:
         "opportunity_priority_thresholds": {"high": 70, "medium": 45},
         "opportunity_attribution_window_days": 30,
         "category_level_for_mix": 1,
+        "quality_thresholds": {"ok": 0.98, "warning": 0.90},
+        "business_weekdays": [1, 2, 3, 4, 5, 6],
     }

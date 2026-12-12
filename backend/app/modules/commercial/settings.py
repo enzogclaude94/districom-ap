@@ -40,5 +40,19 @@ SETTINGS = SettingsScope(
             "Con valor verdadero, un «Cliente Id» de AXUM sin vínculo propio se vincula al cliente con el mismo código "
             "de STORE SYS, solo si el nombre también coincide (ADR 018, docs/IMPORTS.md §3.6). Lo decide un admin.",
         ),
+        SettingSpec(
+            "quality_thresholds",
+            {"ok": 0.98, "warning": 0.90},
+            "Umbrales de calidad de datos",
+            "Cobertura ≥ ok: confiable; entre warning y ok: con advertencia; < warning: no confiable (METRICS.md "
+            "§2.4, decisión D10 de F2.0).",
+        ),
+        SettingSpec(
+            "business_weekdays",
+            [1, 2, 3, 4, 5, 6],
+            "Días hábiles con datos esperados",
+            "Días ISO (1 = lunes … 7 = domingo) en que se espera que cada fuente tenga datos. Un día hábil sin datos "
+            "cargados es un día faltante: nunca se lee como venta cero (METRICS.md §2.3).",
+        ),
     ),
 )
