@@ -303,7 +303,7 @@ Clasificación de los tipos de comprobante de STORE SYS.
 | commercial_universe | bool NOT NULL — **única** definición de "cuenta como actividad comercial" |
 | active, decided_by, decided_at | |
 
-- Sembrados en F1.2 (Enzo, 2026-11-03): `FACTURA A` y `FACTURA B` → `INVOICE` +1 · `NOTA DE CREDITO A` → `CREDIT_NOTE` −1 · `DEVOLUCION X` → `RETURN` −1 (los cuatro en el universo) · `RETIRO PR.` → `INTERNAL_MOVEMENT` · `RECIBOS X` → `RECEIPT` · `VALE PERSONAL V` → `EMPLOYEE_VOUCHER` (fuera del universo, signo 0) · `COMP. INTERNO X` y `FACTURA` sin letra (punto de venta 0000) → `UNCLASSIFIED`, fuera del universo.
+- Sembrados en F1.2 (Enzo, 2026-11-03): `FACTURA A` y `FACTURA B` → `INVOICE` +1 · `NOTA DE CREDITO A` → `CREDIT_NOTE` −1 · `DEVOLUCION X` → `RETURN` −1 (los cuatro en el universo) · `RETIRO PR.` → `INTERNAL_MOVEMENT` · `RECIBOS X` → `RECEIPT` · `VALE PERSONAL V` → `EMPLOYEE_VOUCHER` (fuera del universo, signo 0) · `FACTURA` sin letra (punto de venta 0000) → `UNCLASSIFIED`, fuera del universo. `COMP. INTERNO X` se sembró `UNCLASSIFIED` en F1.2; desde F2.1 (Enzo, 2026-12-12, D1 de F2.0) es el ticket de mostrador a Consumidor Final → `INVOICE` +1, en el universo. La siembra nunca pisa un tipo existente: en una base donde ya estaba `UNCLASSIFIED`, lo reclasifica un admin en *Maestros › Comprobantes*, con motivo y auditoría, sin reescribir comprobantes.
 - Clasificar un tipo es interpretación contable: solo un admin del módulo, con motivo, auditado (`commercial.config.document_type_classified`).
 - Un tipo nuevo entra `UNCLASSIFIED`, `commercial_universe = false`, con issue. La clasificación del resto de los tipos observados requiere confirmación de Enzo (`docs/IMPORTS.md §3.4`).
 
@@ -407,8 +407,9 @@ Unidades vendidas por cliente, producto y día. **Sin importe y sin vínculo a `
 |---|---|
 | id | PK |
 | business_date | date NOT NULL |
-| customer_id | FK `public.customers` NULL — mapping por nombre pendiente |
-| source_customer_name | text NOT NULL — la fuente trae nombre, no código |
+| customer_id | FK `public.customers` NULL — por mapping exacto de `source_customer_code` (ADR 017) |
+| source_customer_code | text NOT NULL — `cod_cliente` del export de ventas con códigos (ADR 017) |
+| source_customer_name | text NULL — solo trazabilidad, nunca para vincular |
 | product_id | FK `products` NULL |
 | source_product_code, source_product_description, source_category | text |
 | quantity | numeric(12,3) — negativa = devolución |

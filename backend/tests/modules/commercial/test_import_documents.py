@@ -116,7 +116,9 @@ def test_types_signs_and_universe_come_from_document_types(db: Session, operator
         "FACTURA B 00000002",
         "NOTA DE CREDITO A 00000003",
         "DEVOLUCION X 00000004",
+        "COMP. INTERNO X 00000008",  # a counter ticket to Consumidor Final (Enzo, F2.0 D1)
     }
+    assert signed("COMP. INTERNO X 00000008") == Decimal("10.00")
     assert found["RETIRO PR. 00000005"].customer_id is None
     assert found["FACTURA A 00000001"].customer_id == customer_id(db, 1)
     assert found["RECIBOS X 00000006"].customer_id == customer_id(db, 1)
@@ -129,7 +131,7 @@ def test_types_signs_and_universe_come_from_document_types(db: Session, operator
     new_type = db.scalars(select(DocumentType).where(DocumentType.source_name == "TICKET Z")).one()
     assert (new_type.document_class, new_type.commercial_universe) == ("UNCLASSIFIED", False)
     unclassified = {i.entity_id for i in open_issues(db, "commercial.document.unclassified_type")}
-    assert {types[i].source_name for i in unclassified} == {"TICKET Z", "COMP. INTERNO X", "FACTURA"}
+    assert {types[i].source_name for i in unclassified} == {"TICKET Z", "FACTURA"}
     statuses = rows(db, job.id)
     assert statuses[11] == ("warning", {"new_document_type"})
     assert statuses[6][0] == "valid"  # RETIRO with codcli 0: outside the universe, nothing to warn

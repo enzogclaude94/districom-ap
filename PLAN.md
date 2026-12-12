@@ -1,6 +1,6 @@
 # PLAN — DistriCom · Plataforma de Inteligencia Comercial
 
-> Estado del documento: **v0.6 — Fase 0 DONE; plataforma modular DONE; Fase 1 de Comercial DONE (F1.0–F1.8 aprobados y mergeados, 2026-12-09); Fase 2 sin autorizar**
+> Estado del documento: **v0.6 — Fase 0 DONE; plataforma modular DONE; Fase 1 de Comercial DONE (F1.0–F1.8 aprobados y mergeados, 2026-12-09); Fase 2 IN_PROGRESS (F2.0 DONE, F2.1 en curso)**
 > Última actualización: 2026-12-09 (secciones de Comercial; las de Rendiciones las mantiene su hilo)
 > Fuente de requisitos: prompt maestro adjunto por Enzo (`message.md`, 165 secciones).
 
@@ -28,7 +28,9 @@
 
 **Plataforma modular — DONE** (PR #3, 2026-10-04; ADR 006, §12).
 
-**Fase 1 — DONE** (2026-12-09, PR #99). Diseño F1.0 aprobado por Enzo el 2026-10-30 (ADR 014, `docs/IMPORTS.md`); implementada por subfases F1.1–F1.8, cada una con su PR y aprobación (§11, `ROADMAP.md`). Fase 2 espera autorización.
+**Fase 1 — DONE** (2026-12-09, PR #99). Diseño F1.0 aprobado por Enzo el 2026-10-30 (ADR 014, `docs/IMPORTS.md`); implementada por subfases F1.1–F1.8, cada una con su PR y aprobación (§11, `ROADMAP.md`).
+
+**Fase 2 — IN_PROGRESS** (autorizada por Enzo el 2026-12-11). F2.0 (contrato del Dashboard: auditoría de `METRICS.md` contra el modelo real y decisiones D1–D17) DONE y aprobada el 2026-12-12; F2.1 (núcleo analítico y métricas de dinero, `METRICS.md` v0.2) en curso. Subfases F2.1–F2.5 en `ROADMAP.md`. Pendiente D17: códigos reales de Consumidor Final, antes de F2.3.
 
 ---
 
@@ -91,6 +93,7 @@ Las ventas de mostrador suelen ir a un cliente genérico. Contarlo como "comprad
 La factura puede traer un vendedor distinto del preventista asignado (rotaciones, reemplazos).
 **Decisión:** `sales.salesperson_id` y `sales.route_id` guardan la atribución **resuelta**, con `attribution_source ∈ {DOCUMENT, ASSIGNMENT_AT_DATE, UNKNOWN}`. Regla: si el documento trae vendedor mapeable se usa; si no, la asignación vigente en la fecha de negocio.
 **Actualización 2026-10-30:** ningún export de STORE SYS trae vendedor por documento; el vendedor y la zona de *Ventas* son la asignación del maestro. La atribución será por asignación vigente en la fecha (`customer_*_assignments`, ADR 014).
+**Actualización 2026-12-12 (F2.0, D5):** en Fase 2 el dinero **no se atribuye** a vendedor ni zona: los comprobantes no los traen y la historia de asignaciones empieza en la primera foto del maestro (con los datos reales, posterior a las ventas). El volumen usa la atribución propia de cada línea de *Ventas*. Una regla de atribución de dinero, o importes por línea (D4), se decide en una etapa propia.
 
 ### R11 — Período de comparación para presets de calendario (BAJO)
 "N días inmediatamente anteriores" es claro para rangos; para "mes actual" (incompleto) compararlo con 30 días previos mezcla calendarios.
@@ -126,9 +129,9 @@ Ninguna modificación cambia el alcance funcional.
 | D1 | ~~¿Repo nuevo o existente?~~ **Resuelto:** `districom-ap`. | — | — |
 | D2 | Exports reales de AXUM y STORE SYS. | **Recibidos (2026-11-11):** clientes, ventas (1 día y octubre), comprobantes y maestro de artículos de STORE SYS; AXUM «Compró / No compró» de octubre (XLSX, ADR 018). | F1.3 (artículos) y F1.4 (AXUM). |
 | D3 | ¿AXUM y STORE SYS comparten código de cliente / producto? | **Decidido (D‑B, 2026-10-30):** espacios independientes hasta comprobarlo con muestras. | — |
-| D4 | ¿Cómo se registran NC y devoluciones en STORE SYS? ¿Importes con o sin IVA? | Comprobantes separados; `netosa` sin signo y `total` con signo; signo canónico por `document_types`. Clasificación confirmada por Enzo (2026-11-03) y sembrada en F1.2; `COMP. INTERNO X` y `FACTURA` sin letra quedan `UNCLASSIFIED`. | Siembra de `document_types` (F1.2). |
+| D4 | ¿Cómo se registran NC y devoluciones en STORE SYS? ¿Importes con o sin IVA? | Comprobantes separados; `netosa` sin signo y `total` con signo; signo canónico por `document_types`. Clasificación confirmada por Enzo (2026-11-03) y sembrada en F1.2. **2026-12-12 (F2.0, D1):** `COMP. INTERNO X` = ticket de mostrador a Consumidor Final → `INVOICE` +1, dentro del universo (siembra de F2.1; en bases existentes lo reclasifica un admin con motivo). `FACTURA` sin letra queda `UNCLASSIFIED` y se informa en calidad (D2). Anulaciones: semántica desconocida, sin estado `CANCELLED` (D3). | Siembra de `document_types` (F1.2). |
 | D5 | Desfase típico pedido → factura en preventa. | 2 días. | Conversión facturada. |
-| D6 | ¿Cómo se distingue boca de expendio en STORE SYS? | Regla configurable de mapping. | Se decide en la fase que lo use (DATA_MODEL §6.4). |
+| D6 | ¿Cómo se distingue boca de expendio en STORE SYS? | Regla configurable de mapping. **2026-12-12 (F2.0, D7):** fuera de Fase 2; no se infiere canal. | Se decide en la fase que lo use (DATA_MODEL §6.4). |
 | D7 | Hosting objetivo (VPS propio, cloud, on‑premise). | Docker Compose en un VPS. | Fase 0 (deploy), no bloquea desarrollo local. |
 
 ---
