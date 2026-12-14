@@ -4,6 +4,7 @@
 > v0.5 · 2026-10-30: Fase 1 de Comercial **IN_PROGRESS** con diseño F1.0 aprobado (ADR 014) y subfases F1.0–F1.8.
 > v0.6 · 2026-12-09: Fase 1 de Comercial **DONE** (F1.8 aprobada y mergeada, PR #99; los 16 puntos de su Definition of Done en PASS). Fase 2 sin autorizar.
 > v0.7 · 2026-12-12: Fase 2 **IN_PROGRESS**. F2.0 (contrato del Dashboard) DONE y aprobada con las decisiones D1–D16; F2.1 (núcleo analítico y métricas de dinero) IN_PROGRESS. Alcance de Fase 2 corregido contra las fuentes reales.
+> v0.8 · 2026-12-14: F2.1 **DONE** (PR #102 aprobado y mergeado, CI 13/13). F2.2 sin autorizar: antes se preparan productos, categorías y vendedores reales.
 > Estados: `PLANNED`, `PREPARATION` (análisis previo, sin implementación), `IN_PROGRESS`, `BLOCKED`, `DONE`.
 > Una fase es `DONE` solo si cumple la Definition of Done de fase (`CLAUDE.md §7`) y todos sus criterios críticos están en PASS.
 
@@ -25,7 +26,7 @@ DistriCom es una plataforma modular (ADR 006). Este roadmap tiene tres carriles:
 |---|---|---|---|
 | 0 | Fundación y arquitectura | **DONE** (aprobada y mergeada el 2026-10-02, PR #1) | — |
 | 1 | Importación y maestros | **DONE** (F1.0–F1.8, cerrada 2026-12-09 con PR #99) | 0 · PL‑1 · PL‑2a |
-| 2 | Dashboard general | IN_PROGRESS (F2.0 DONE · F2.1 IN_PROGRESS) | 1 |
+| 2 | Dashboard general | IN_PROGRESS (F2.0 y F2.1 DONE · F2.2 sin autorizar) | 1 |
 | 3 | Rutas y preventistas | PLANNED | 2 |
 | 4 | Cliente 360° y estados | PLANNED | 1 (puede ir en paralelo con 3) |
 | 5 | Portfolio y penetración | PLANNED | 2, 4 |
@@ -119,8 +120,8 @@ Cada subfase es un PR propio que espera la aprobación de Enzo antes de la sigui
 | Sub | Contenido | Estado |
 |---|---|---|
 | F2.0 | Auditoría de `METRICS.md` contra el modelo real, contrato del Dashboard y decisiones D1–D17 | DONE (2026-12-12) |
-| F2.1 | `METRICS.md` v0.2; `COMP. INTERNO X` como ticket de mostrador en la siembra (D1); núcleo analítico (períodos, comparación, `data_through`, cobertura por fuente, registro de métricas, aplicabilidad de filtros, confiabilidad); `money.*` y `quality.*` de comprobantes; API de solo lectura (métricas, bloque de dinero, series, drill‑down de comprobantes); sin migración ni UI | IN_PROGRESS |
-| F2.2 | Volumen y productos desde `sale_lines` (requiere productos reales clasificados, D8) | PLANNED |
+| F2.1 | `METRICS.md` v0.2; `COMP. INTERNO X` como ticket de mostrador en la siembra (D1); núcleo analítico (períodos, comparación, `data_through`, cobertura por fuente, registro de métricas, aplicabilidad de filtros, confiabilidad); `money.*` y `quality.*` de comprobantes; API de solo lectura (métricas, bloque de dinero, series, drill‑down de comprobantes); regla estricta de comparación («sin historia» / «comparación incompleta»); sin migración ni UI | DONE (2026-12-14, PR #102) |
+| F2.2 | Volumen y productos desde `sale_lines` (requiere productos reales clasificados, D8) | PLANNED: sin autorizar hasta preparar productos, categorías y vendedores reales |
 | F2.3 | Clientes, `money.avg_per_buyer` y no compras (requiere D17: códigos de Consumidor Final) | PLANNED |
 | F2.4 | Pantalla `/comercial/dashboard` (`/comercial` redirige, D15), drill‑downs, demo ampliada (D16), E2E | PLANNED |
 | F2.5 | Performance con la demo grande, coherencia entre vistas, privacidad por rol y cierre | PLANNED |

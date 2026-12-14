@@ -1,6 +1,6 @@
 # PLAN — DistriCom · Plataforma de Inteligencia Comercial
 
-> Estado del documento: **v0.6 — Fase 0 DONE; plataforma modular DONE; Fase 1 de Comercial DONE (F1.0–F1.8 aprobados y mergeados, 2026-12-09); Fase 2 IN_PROGRESS (F2.0 DONE, F2.1 en curso)**
+> Estado del documento: **v0.6 — Fase 0 DONE; plataforma modular DONE; Fase 1 de Comercial DONE (F1.0–F1.8 aprobados y mergeados, 2026-12-09); Fase 2 IN_PROGRESS (F2.0 y F2.1 DONE; F2.2 sin autorizar)**
 > Última actualización: 2026-12-09 (secciones de Comercial; las de Rendiciones las mantiene su hilo)
 > Fuente de requisitos: prompt maestro adjunto por Enzo (`message.md`, 165 secciones).
 
@@ -30,7 +30,7 @@
 
 **Fase 1 — DONE** (2026-12-09, PR #99). Diseño F1.0 aprobado por Enzo el 2026-10-30 (ADR 014, `docs/IMPORTS.md`); implementada por subfases F1.1–F1.8, cada una con su PR y aprobación (§11, `ROADMAP.md`).
 
-**Fase 2 — IN_PROGRESS** (autorizada por Enzo el 2026-12-11). F2.0 (contrato del Dashboard: auditoría de `METRICS.md` contra el modelo real y decisiones D1–D17) DONE y aprobada el 2026-12-12; F2.1 (núcleo analítico y métricas de dinero, `METRICS.md` v0.2) en curso. Subfases F2.1–F2.5 en `ROADMAP.md`. Pendiente D17: códigos reales de Consumidor Final, antes de F2.3.
+**Fase 2 — IN_PROGRESS** (autorizada por Enzo el 2026-12-11). F2.0 (contrato del Dashboard: auditoría de `METRICS.md` contra el modelo real y decisiones D1–D17) DONE y aprobada el 2026-12-12; F2.1 (núcleo analítico y métricas de dinero, `METRICS.md` v0.2) DONE: PR #102 aprobado y mergeado el 2026-12-14. F2.2 espera autorización; antes se preparan los productos, categorías y vendedores reales para no medir volumen sobre datos sin clasificar. Subfases F2.1–F2.5 en `ROADMAP.md`. Pendiente D17: códigos reales de Consumidor Final, antes de F2.3.
 
 ---
 
