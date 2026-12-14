@@ -4,6 +4,39 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). C
 
 ## [Unreleased]
 
+### Added — F2.1: Núcleo analítico y métricas de dinero (IN_PROGRESS)
+- **`METRICS.md` v0.2**, reconciliada con el modelo real de Fase 1 y con las decisiones D1–D16 de F2.0. El dinero sale solo de comprobantes y el volumen solo de líneas de venta, sin cruzarlos fila a fila. Cubre:
+  - días cargados por fuente: un día sin carga nunca es venta cero;
+  - historia automática por fuente («sin historia») y regla estricta de comparación: con un día faltante en el período anterior no hay `previous` ni variación («comparación incompleta»);
+  - confiabilidad `OK` / `WARNING` / `UNRELIABLE` con umbrales 98 % / 90 %;
+  - filtros `NOT_APPLICABLE`.
+  - Las definiciones v0.1 sin fuente o de fases posteriores quedan como especificación futura, con su clase A/B/C/D.
+- **API de solo lectura** `/api/v1/commercial/analytics/` para `viewer`: `periods/resolve`, `metrics`, `dashboard?block=money`, `series` (día, semana o mes, con comparación) y `drilldown` de comprobantes (paginado, ordenable, sin CUIT, dirección, teléfono ni códigos o nombres crudos).
+  - Cada métrica devuelve:
+    - valor, numerador y denominador;
+    - comparación, variación y etiqueta;
+    - definición;
+    - estado de confiabilidad con sus razones.
+- **Métricas implementadas:**
+  - dinero: `money.net_sales`, `money.invoice_count`, `money.avg_ticket` y `money.returns`;
+  - calidad: `quality.unclassified_documents`, `quality.unclassified_net`, `quality.documents_customer_resolved` y `quality.documents_days_loaded`.
+  - Están en un registro único (`backend/app/modules/commercial/analytics/metrics/`), con un test que compara el mismo KPI por métricas, bloque, serie y drill‑down.
+- **Settings nuevos**, con default en el código: `commercial.quality_thresholds` y `commercial.business_weekdays` (lunes a sábado).
+- **Fixture verificable a mano** en `backend/tests/fixtures/commercial_money.py`: venta neta 1.850,00, 4 tickets, ticket 462,50, devoluciones 150,00.
+
+### Changed — F2.1
+- **`COMP. INTERNO X` se siembra como ticket de mostrador a Consumidor Final** (`INVOICE`, +1, dentro del universo; Enzo, D1 de F2.0): suma a la venta neta, cuenta como comprobante de venta y entra en el ticket promedio.
+  - La siembra solo cubre instalaciones nuevas: nunca pisa un tipo existente.
+  - En una base donde ya estaba `UNCLASSIFIED`, lo reclasifica un admin en *Maestros › Comprobantes* con motivo. La reclasificación queda auditada (`commercial.config.document_type_classified`) y cierra el aviso de calidad.
+  - Ningún comprobante se reescribe.
+  - `FACTURA` sin letra sigue fuera del universo y genera una advertencia de calidad aunque su neto sea 0.
+- **Documentación de Fase 2 actualizada:**
+  - ROADMAP: alcance de Fase 2 corregido y subfases F2.0–F2.5.
+  - PLAN: D4, D6 y R10 actualizados con D1, D5 y D7.
+  - DATA_MODEL §6.1: tipos sembrados; §6.2: el cliente de una línea se vincula por `source_customer_code`.
+  - IMPORTS §3.4.
+- Sin migraciones.
+
 ### Fase 1 de Inteligencia Comercial — DONE (2026-12-09)
 - F1.8 aprobada y mergeada (PR #99); con ella la Fase 1 (Importación y maestros) queda cerrada: los 16 puntos de su Definition of Done en PASS, CI 13/13. La Fase 2 espera autorización.
 

@@ -337,7 +337,7 @@ def test_document_types_as_confirmed(db: Session, seeded: None) -> None:
         "RETIRO PR.": ("INTERNAL_MOVEMENT", 0, False),
         "RECIBOS X": ("RECEIPT", 0, False),
         "VALE PERSONAL V": ("EMPLOYEE_VOUCHER", 0, False),
-        "COMP. INTERNO X": ("UNCLASSIFIED", 0, False),
+        "COMP. INTERNO X": ("INVOICE", 1, True),  # counter ticket to Consumidor Final (Enzo, F2.0 D1)
         "FACTURA": ("UNCLASSIFIED", 0, False),
     }
 

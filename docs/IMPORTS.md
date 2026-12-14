@@ -192,7 +192,7 @@ SUBIR → DETECTAR → ANALIZAR ─────────────► PREVI
 | `FACTURA A`, `FACTURA B` | 11 | `INVOICE` | Sí | A confirmar |
 | `NOTA DE CREDITO A` | 1 (total negativo) | `CREDIT_NOTE` (signo −1) | Sí | A confirmar |
 | `DEVOLUCION X` | 11 (total negativo) | `RETURN` (signo −1) | Sí | A confirmar |
-| `COMP. INTERNO X` | 78 (incluye Consumidor Final) | `INVOICE` (comprobante interno) | Sí | A confirmar |
+| `COMP. INTERNO X` | 78 (incluye Consumidor Final) | `INVOICE` +1: ticket de mostrador a Consumidor Final | Sí | Confirmado por Enzo (2026-12-12, D1 de F2.0) |
 | `RECIBOS X` | 72 (neto 0) | `RECEIPT` (cobranza) | No | A confirmar |
 | `VALE PERSONAL V` | 3 (neto 0; `codcli` que no coincide con el maestro, a confirmar en S3) | `EMPLOYEE_VOUCHER` | No | A confirmar |
 | `FACTURA` sin letra, punto de venta `0000` | 2 (neto 0, total > 0) | `UNCLASSIFIED` | No | A confirmar |
@@ -211,7 +211,8 @@ SUBIR → DETECTAR → ANALIZAR ─────────────► PREVI
 - **`codcli = 0`:** sin cliente, válido para tipos fuera del universo. En un tipo del universo es un warning.
 
 **Implementado en F1.3a** (contrato: el export original `comprobantes emitidos`):
-- La clasificación de §3.4 ya está confirmada por Enzo y sembrada (F1.2): solo `COMP. INTERNO X` y `FACTURA` sin letra quedan `UNCLASSIFIED`. La tabla de arriba conserva la propuesta original.
+- La clasificación de §3.4 ya está confirmada por Enzo y sembrada (F1.2): solo `COMP. INTERNO X` y `FACTURA` sin letra quedaban `UNCLASSIFIED`. La tabla de arriba conserva la propuesta original.
+- **2026-12-12 (F2.0, D1–D3):** `COMP. INTERNO X` es el ticket de mostrador a Consumidor Final → `INVOICE` +1, dentro del universo; la siembra lo clasifica así desde F2.1 y, en una base donde ya existía `UNCLASSIFIED`, lo reclasifica un admin en *Maestros › Comprobantes* (con motivo y auditoría; ningún comprobante se reescribe ni se reimporta: la clase se lee del tipo). `FACTURA` sin letra sigue `UNCLASSIFIED`, fuera del universo y visible en calidad. Las anulaciones tienen semántica desconocida: no hay estado `CANCELLED` ni se infieren hasta tener un export real.
 - `nommov` se lee como `<tipo> PPPP-NNNNNNNN`; el tipo incluye su letra tal como STORE SYS lo nombra (`FACTURA A`, `RECIBOS X`, `VALE PERSONAL V`, `RETIRO PR.` y `FACTURA` sin letra). `document_key = name_key(tipo) | PPPP | NNNNNNNN`.
 - `codcli` se resuelve por mapping exacto `customer/STORE_SYS/customer`, **salvo** en las clases `EMPLOYEE_VOUCHER` e `INTERNAL_MOVEMENT`, cuyo código no es de cliente (vale de personal, retiro): se guarda en `source_customer_code` y nunca se vincula. Un código sin mapping deja la fila `pending_resolution` y el issue `commercial.customer.unresolved_code`; los comprobantes no crean clientes ni mappings de clientes (solo el maestro).
 - Una fila con contenido distinto para una clave ya importada se rechaza y abre `commercial.document.changed` (uno por comprobante); la misma clave dos veces en el archivo: igual → la segunda `duplicate`; distinta → ambas rechazadas.
