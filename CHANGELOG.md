@@ -4,6 +4,18 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). C
 
 ## [Unreleased]
 
+### Added — F2.2-PREP (P2): el producto adopta el rubro de sus ventas
+- **Rubro desde las ventas.** El maestro de artículos de STORE SYS no trae rubro, y las ventas sí. Al confirmar ventas, un producto resuelto sin `source_category` toma el rubro de sus líneas, si el archivo trae uno solo.
+  - Se guarda tal como viene; la normalización solo sirve para el mapping.
+  - Si el rubro tiene mapping y el producto no tiene categoría, la recibe por la regla existente (`SOURCE_MAPPING`).
+- **Conflictos.** Dos rubros para un mismo producto, o uno distinto del ya establecido, no cambian nada y abren el aviso nuevo `commercial.product.source_category_conflict`, que cierra una persona.
+- **Auditoría.** Evento `commercial.catalog.source_categories_adopted` por job, con los conteos.
+- **Sin migración ni cambio de contrato.** No cambia el archivo de ventas ni el de artículos. Las ventas no crean productos y no se reescriben líneas.
+- Todavía no se aplican los mappings ni las clasificaciones administrativas aprobadas (P1, P3–P10).
+
+### Fixed — F2.2-PREP
+- **Un reimport del maestro de artículos ya no borra el rubro.** Antes, una fila cambiada copiaba su `rubro` vacío sobre `products.source_category`. Ahora un rubro vacío no pisa el establecido, y uno distinto abre el mismo aviso de conflicto.
+
 ### Added — F2.1: Núcleo analítico y métricas de dinero (DONE, PR #102)
 - **`METRICS.md` v0.2**, reconciliada con el modelo real de Fase 1 y con las decisiones D1–D16 de F2.0. El dinero sale solo de comprobantes y el volumen solo de líneas de venta, sin cruzarlos fila a fila. Cubre:
   - días cargados por fuente: un día sin carga nunca es venta cero;
