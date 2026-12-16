@@ -4,11 +4,16 @@
 confirmation's transaction: they refresh only `source_*` and the price history. Category, kind, eligibility and
 family are DistriCom's: set by an explicit source-category mapping (only while the product has none) or by an admin,
 never by an import and never inferred from the description.
+
+The articles export brings no rubro; the sales export does, on every line. `adopt_source_categories` (F2.2-PREP, P2)
+lets a product without rubro take the one its sales bring, when they bring exactly one: then the existing
+source-category mapping can classify it. An established rubro never changes silently: a different one opens
+`commercial.product.source_category_conflict` and the product keeps what it had.
 """
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -28,6 +33,7 @@ from app.platform.quality.service import record_issue, resolve_open
 
 STORE_SYS = "STORE_SYS"
 WITHOUT_CATEGORY = "commercial.product.without_category"
+SOURCE_CATEGORY_CONFLICT = "commercial.product.source_category_conflict"
 
 
 @dataclass(frozen=True)
@@ -136,17 +142,79 @@ def upsert_from_source(db: Session, record: SourceProduct, *, job_id: int) -> tu
     else:
         outcome = "updated"
     for name, column in SOURCE_FIELDS.items():
-        setattr(product, column, getattr(record, name))
+        if name != "category":
+            setattr(product, column, getattr(record, name))
     product.source_row_hash = digest
     product.last_seen_job_id = job_id
     if product.id is None:
         db.add(product)
     db.flush()
+    if record.category and record.category.strip():  # a blank rubro says nothing: it never erases one
+        _observe_source_category(db, product, [record.category], job_id=job_id, origin="commercial.store_sys.products")
     if product.category_origin == "NONE" and (category := _category_for(db, product.source_category)):
         _give_category(product, category, "SOURCE_MAPPING")
         db.flush()
     _flag_without_category(db, product, job_id)
     return product, outcome
+
+
+def _observe_source_category(
+    db: Session, product: Product, observed: Collection[str], *, job_id: int | None, origin: str
+) -> str:
+    """What a source says the product's rubro is: `"adopted"` (the product had none and the source brings exactly
+    one), `"same"` (it brings the one it already has) or `"conflict"` (two rubros, or another one: nothing changes and
+    an issue opens). The value is kept as the source writes it; `source_key` is only for the mapping."""
+    values = sorted(set(observed))
+    current = product.source_category
+    if len(values) > 1 or (current is not None and values and current != values[0]):
+        record_issue(
+            db,
+            SOURCE_CATEGORY_CONFLICT,
+            f"product:{product.id}",
+            job_id=job_id,
+            entity_type="commercial.product",
+            entity_id=product.id,
+            details={"product_id": product.id, "current": current, "observed": values, "origin": origin},
+        )
+        return "conflict"
+    if current is not None or not values:
+        return "same"
+    product.source_category = values[0]
+    return "adopted"
+
+
+@dataclass(frozen=True)
+class Adoption:
+    adopted: int = 0  # products that took the rubro of their sales
+    classified: int = 0  # of those, the ones a source-category mapping gave a category to
+    conflicts: int = 0  # products whose sales bring two rubros, or not the one they have
+
+
+def adopt_source_categories(
+    db: Session, observed: Mapping[int, Collection[str]], *, job_id: int, origin: str
+) -> Adoption:
+    """Give each product the rubro the lines of one import bring for it (`observed`: product id → the non-blank
+    rubros, as written), only while it has none, in the caller's transaction. A product a person or a mapping
+    already classified keeps its category; one still without category gets it from the rubro's mapping, by the
+    same rule as the articles import. Nothing else of the product changes, and the sale lines are not touched."""
+    if not observed:
+        return Adoption()
+    adopted = classified = conflicts = 0
+    products = db.scalars(
+        select(Product).where(Product.id.in_(list(observed))).order_by(Product.id).with_for_update()
+    ).all()
+    for product in products:
+        outcome = _observe_source_category(db, product, observed[product.id], job_id=job_id, origin=origin)
+        if outcome == "conflict":
+            conflicts += 1
+        elif outcome == "adopted":
+            adopted += 1
+            if product.category_origin == "NONE" and (category := _category_for(db, product.source_category)):
+                _give_category(product, category, "SOURCE_MAPPING")
+                resolve_open(db, WITHOUT_CATEGORY, f"product:{product.id}", user_id=None, note="Categoría por el rubro")
+                classified += 1
+    db.flush()
+    return Adoption(adopted, classified, conflicts)
 
 
 def set_source_category(

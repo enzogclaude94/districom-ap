@@ -285,7 +285,7 @@ Listas de precio de STORE SYS **con semántica**.
 Seed: 1 Precio oficial de preventa · 2 Boca de Expendio · 3 Promocional por 3 bultos o más · 4 Precios especiales · 5 Bandera. Las listas 6 y 7 (esperadas según Enzo) se siembran `UNASSIGNED` solo si la muestra del maestro de artículos las confirma (ADR 014 S5). Una lista nueva se agrega como fila, sin tocar código.
 
 #### product_categories
-`id`, `code` UNIQUE, `name`, `default_product_kind`, `default_analytics_eligible` bool, `parent_id` FK self NULL (reservado; un nivel en Fase 1), `sort_order`, `active`. Sembradas (Enzo, 2026-11-04): `GASEOSAS`, `VINOS`, `CERVEZAS`, `JUGOS`, `AGUAS`, `BEBIDAS_BLANCAS`, `MERCADERIA`, todas `PRODUCT` y `default_analytics_eligible = true`. El seed no crea `source_category_mappings`: un rubro se mapea cuando aparece en el maestro real. Un producto puntual puede quedar `analytics_eligible = false` (override manual) sin excluir su rubro.
+`id`, `code` UNIQUE, `name`, `default_product_kind`, `default_analytics_eligible` bool, `parent_id` FK self NULL (reservado; un nivel en Fase 1), `sort_order`, `active`. Sembradas (Enzo, 2026-11-04): `GASEOSAS`, `VINOS`, `CERVEZAS`, `JUGOS`, `AGUAS`, `BEBIDAS_BLANCAS`, `MERCADERIA`, todas `PRODUCT` y `default_analytics_eligible = true`. El seed no crea `source_category_mappings`: un rubro se mapea cuando aparece en una fuente real. El maestro de artículos no trae rubro; el producto lo adopta de sus ventas (`docs/IMPORTS.md §3.3`, F2.2-PREP). Un producto puntual puede quedar `analytics_eligible = false` (override manual) sin excluir su rubro.
 
 #### source_category_mappings
 Traducción explícita **rubro fuente → categoría canónica**.

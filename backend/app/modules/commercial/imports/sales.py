@@ -8,6 +8,8 @@ cliente, vendedor, zona, fecha, lista_de_precios. Units only: no amounts and no 
   created. A code without one keeps the line with `customer_id NULL`, pending, and an issue; this import never
   creates customers. The name is kept as it comes (`source_customer_name`), never used to resolve.
 - Seller by its `employee/STORE_SYS/seller` mapping; zone by its canonical name; the source values are kept.
+- Rubro: kept on the line as it comes; a product without rubro adopts the one its lines bring, when they bring
+  exactly one (`catalog.adopt_source_categories`, docs/IMPORTS.md §3.3). Two rubros never pick one.
 - Identical rows are distinct sales: all are kept, numbered by `occurrence`.
 - Idempotency by period and declared scope (`sales.service.plan`): never by content.
 
@@ -24,6 +26,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.modules.commercial.catalog import service as catalog
 from app.modules.commercial.catalog.models import Product
 from app.modules.commercial.config.models import PriceList, Zone
 from app.modules.commercial.config.service import source_key
@@ -323,6 +326,7 @@ class SalesAdapter:
         customers: dict[str, mappings.Resolution] = {}
         seller_mappings: dict[str, Any] = {}
         pending_products = 0
+        rubros: dict[int, set[str]] = {}
         lines: list[tuple[int, SaleLine]] = []
         for row in rows:
             record = row.normalized
@@ -349,6 +353,8 @@ class SalesAdapter:
                         flag_unmapped_seller(db, seller_mappings[record["seller"]], context.job_id, TYPE_KEY)
                 seller = seller_mappings[record["seller"]]
             product_id = products.get(record["product_code"])
+            if product_id is not None and record["category"]:
+                rubros.setdefault(product_id, set()).add(record["category"])
             if product_id is None:
                 pending_products += 1
                 record_issue(
@@ -389,6 +395,20 @@ class SalesAdapter:
             lines.append((row.id, line))
         db.flush()  # one flush for all the lines: their ids are known only after it
         outcomes = [RowOutcome(row_id, "inserted", "commercial.sale_line", line.id) for row_id, line in lines]
+        adoption = catalog.adopt_source_categories(db, rubros, job_id=context.job_id, origin=TYPE_KEY)
+        if adoption.adopted or adoption.conflicts:
+            record_event(
+                db,
+                "commercial.catalog.source_categories_adopted",
+                user_id=context.user_id,
+                entity_type="import_job",
+                entity_id=str(context.job_id),
+                payload={
+                    "products_adopted": adoption.adopted,
+                    "products_classified": adoption.classified,
+                    "products_in_conflict": adoption.conflicts,
+                },
+            )
         if pending_products:
             record_issue(
                 db,
