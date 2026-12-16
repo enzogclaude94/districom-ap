@@ -149,7 +149,7 @@ def upsert_from_source(db: Session, record: SourceProduct, *, job_id: int) -> tu
     if product.id is None:
         db.add(product)
     db.flush()
-    if record.category is not None:
+    if record.category and record.category.strip():  # a blank rubro says nothing: it never erases one
         _observe_source_category(db, product, [record.category], job_id=job_id, origin="commercial.store_sys.products")
     if product.category_origin == "NONE" and (category := _category_for(db, product.source_category)):
         _give_category(product, category, "SOURCE_MAPPING")

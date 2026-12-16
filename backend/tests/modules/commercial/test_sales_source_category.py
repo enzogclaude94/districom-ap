@@ -219,3 +219,15 @@ def _all(db: Session) -> list[Product]:
     for p in found:
         db.refresh(p)
     return found
+
+
+def test_an_articles_source_with_another_rubro_does_not_change_it(db: Session, operator: User) -> None:
+    run(db, operator, sales(sale(100, 1, category="CERVEZAS")), SALES)
+    job_id = make_job(db, operator.id)
+    upsert_from_source(db, SourceProduct(code="100", description="ARTICULO 100", category="VINOS"), job_id=job_id)
+    db.commit()
+    found = product(db, "100")
+    assert found.source_category == "CERVEZAS"
+    [issue] = open_issues(db, CONFLICT, found.id)
+    assert (issue.details["current"], issue.details["observed"]) == ("CERVEZAS", ["VINOS"])
+    assert issue.details["origin"] == PRODUCTS
