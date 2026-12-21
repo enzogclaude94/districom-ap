@@ -108,7 +108,12 @@ def test_reimport_updates_source_only_and_never_canonical(db: Session, admin, jo
     updated, outcome = service.upsert_from_source(db, changed, job_id=jobs[2])
     db.commit()
     assert outcome == "updated"
-    assert (updated.source_description, updated.source_category, updated.source_vat) == ("QUILMES CLASICA 1L", "", None)
+    # A blank rubro never erases the established one (F2.2-PREP, P2): the other source fields refresh.
+    assert (updated.source_description, updated.source_category, updated.source_vat) == (
+        "QUILMES CLASICA 1L",
+        "CERVEZAS",
+        None,
+    )
     # Canonical: untouched, though the source rubro went blank.
     assert (updated.canonical_category_id, updated.category_origin, updated.family_id) == (beer.id, "MANUAL", family.id)
     assert (updated.analytics_eligible, updated.eligibility_origin) == (True, "CATEGORY_DEFAULT")

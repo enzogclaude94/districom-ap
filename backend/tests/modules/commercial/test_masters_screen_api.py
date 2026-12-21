@@ -657,6 +657,7 @@ def test_a_masters_fix_always_declares_a_relative_path() -> None:
     masters = [s for s in registry.all() if s.fix == "masters"]
     assert {s.code for s in masters} == {
         "commercial.product.without_category",
+        "commercial.product.source_category_conflict",
         "commercial.product.prices_not_loaded",
         "commercial.zone.unconfigured",
         "commercial.document.unclassified_type",

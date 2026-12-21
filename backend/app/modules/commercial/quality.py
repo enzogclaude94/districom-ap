@@ -125,6 +125,17 @@ QUALITY_CODES = (
         fix_path=_entity_path("productos"),
     ),
     QualityCodeSpec(
+        "commercial.product.source_category_conflict",
+        "warning",
+        "Artículo con rubros distintos",
+        group=PRODUCTS,
+        description="Las ventas traen para el artículo dos rubros distintos, o uno distinto del que ya tenía. No se "
+        "eligió ninguno: el artículo conserva su rubro y su categoría.",
+        action="Revisá el rubro del artículo en STORE SYS y, si hace falta, clasificalo a mano en Maestros.",
+        fix="masters",
+        fix_path=_entity_path("productos"),
+    ),
+    QualityCodeSpec(
         "commercial.product.unknown",
         "warning",
         "Artículo que no está en el maestro",

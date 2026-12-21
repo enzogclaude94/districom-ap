@@ -157,6 +157,16 @@ SUBIR → DETECTAR → ANALIZAR ─────────────► PREVI
 - **Producto por código exacto.** `codigo` contra `products.source_code`; nunca por descripción.
 - **Producto desconocido.** Si no existe en el maestro, la línea se guarda con `product_id NULL` y se abre el issue `commercial.product.unknown`. Las ventas no crean productos.
 - **Filas idénticas.** Son legítimas (9 en la muestra) y **no se deduplican**: cada una conserva su `occurrence`.
+- **Rubro del producto desde las ventas** (F2.2-PREP, P2; Enzo 2026-12-16). El maestro de artículos no trae rubro, y las ventas sí lo traen en cada línea. Al confirmar un import de ventas:
+  - **Qué se adopta.** Un producto **resuelto** con `products.source_category` vacío toma el rubro que traen sus líneas del archivo, si traen **uno solo**. Las líneas con rubro vacío no cuentan. El valor se guarda tal como lo deja el lector (espacios colapsados, sin cambiar mayúsculas). `source_key` se usa solo para buscar el mapping.
+  - **Categoría.** Si el rubro tiene mapping (`source_category_mappings`) y el producto todavía no tiene categoría (`category_origin = NONE`), recibe la categoría por la misma regla que el import de artículos (`SOURCE_MAPPING`). La elegibilidad la da el default de la categoría, salvo que un admin la haya fijado a mano. Se cierra `commercial.product.without_category`.
+  - **Dos rubros.** Si el archivo trae dos rubros distintos para el mismo producto, o uno distinto del que el producto ya tiene, no se elige ninguno y nada cambia. Se abre `commercial.product.source_category_conflict` por producto, con el rubro actual, los observados y el job. Solo una persona lo cierra.
+  - **Nada se pisa.** Una clasificación manual se conserva: solo se registra el rubro como dato de fuente. Un rubro ya establecido no cambia, ni por ventas ni por un import de artículos sin rubro.
+  - **Sin efectos colaterales.** Las ventas no crean productos. Las líneas (`sale_lines`), también las anteriores, no se reescriben.
+  - **Rubro vacío.** Un rubro actual `NULL`, vacío o con solo espacios cuenta como ausente: el producto adopta el de sus ventas. Un import de artículos anterior podía guardar una cadena vacía. Los rubros válidos se comparan y se guardan igual que siempre.
+  - **Idempotencia (del catálogo).** Reimportar o reprocesar las mismas ventas no cambia el estado del catálogo: el producto conserva el rubro, la categoría y la elegibilidad. No significa que no quede registro: si esas ventas traen un conflicto, cada import vuelve a sumar una ocurrencia al aviso abierto (o abre uno nuevo si alguien había cerrado el anterior) y deja otra vez el evento de auditoría con sus conteos.
+  - **Auditoría.** Cada job que adopta o encuentra conflictos deja `commercial.catalog.source_categories_adopted` con los conteos (`products_adopted`, `products_classified`, `products_in_conflict`).
+  - **Ventas ya cargadas.** El rubro se toma al confirmar. Para las ventas cargadas antes de esta regla, se aplica reprocesando ese job de ventas (§7.3) o con el próximo import.
 - **Idempotencia por período y scope.** Ver §5.3.
 
 **Implementado y cerrado en F1.3a** (contrato: export `ventas` con `codigo` y `cod_cliente`; ADR 014 S4/S7 cerrados, ADR 017). El formato de un día sin `cod_cliente` ya no se acepta (`missing_columns`).
@@ -165,7 +175,7 @@ SUBIR → DETECTAR → ANALIZAR ─────────────► PREVI
 - Producto desconocido: línea con `product_id NULL`, issue `commercial.product.unknown` por código y `commercial.sale_line.product_pending` por job. Vendedor sin vincular: `commercial.seller.unmapped`.
 - Zona: se resuelve por `name_key`; una zona que no existe queda `zone_id NULL` con warning (las ventas no crean zonas). Lista: `LISTA n` → `price_lists.list_number`; una lista no configurada queda `price_list_id NULL` con warning (nunca se inventa).
 - Cantidades negativas y fraccionarias (hasta 3 decimales) se guardan tal cual; las filas idénticas se numeran con `occurrence`.
-- `rubro` se guarda como fuente y nunca asigna categoría canónica.
+- `rubro` se guarda como fuente en la línea. Asigna categoría solo a través del producto: el producto lo adopta si no tenía rubro y existe un mapping explícito (ver la regla «Rubro del producto desde las ventas»).
 - **Validado con el export real de octubre 2026** (7414 líneas, 27 días del 01 al 31; los únicos días sin filas son los 4 domingos): 408/408 códigos de cliente resueltos por código, 0 inconsistencias código↔nombre (3 nombres con dos códigos, que el código separa); 194 de 214 códigos de artículo en el maestro (20 desconocidos, 257 líneas pendientes); 179 cantidades negativas y 69 fraccionarias guardadas tal cual; 387 filas idénticas conservadas. Reimport idéntico → `duplicate`; reproceso `FULL` → reemplaza las 7414; ver §5.3 para reemplazos parciales.
 
 ### 3.4 STORE SYS · Comprobantes emitidos (`commercial.store_sys.documents`)
@@ -235,7 +245,7 @@ SUBIR → DETECTAR → ANALIZAR ─────────────► PREVI
 **Reglas:**
 - **Identidad:** `codart`. Este es el único import que crea productos. Un código repetido en el archivo rechaza todas sus filas y abre `commercial.product.duplicate_code`.
 - **Reimport:** solo actualiza `source_*` (`unchanged` si el contenido es igual). Nunca pisa categoría, tipo, elegibilidad ni familia.
-- **Rubro:** el export no lo trae. Todo producto nuevo queda sin categoría, `analytics_eligible = false` (D‑D) y con `commercial.product.without_category`. No se crean mappings de rubro y no se infiere nada de la descripción (ni familia, ni capacidad, ni pack). Si un export futuro trae rubro, esa fase registra el código que lo revise (F1.6 sacó `commercial.product.unmapped_category`, que nada podía emitir).
+- **Rubro:** el export no lo trae. Todo producto nuevo queda sin categoría, `analytics_eligible = false` (D‑D) y con `commercial.product.without_category`. No se crean mappings de rubro y no se infiere nada de la descripción (ni familia, ni capacidad, ni pack). El rubro llega por las ventas (§3.3, F2.2-PREP). Un reimport del maestro sin rubro **no borra** el que el producto ya tiene. Si un export futuro trae un rubro distinto del establecido, no lo pisa y abre `commercial.product.source_category_conflict` (F1.6 sacó `commercial.product.unmapped_category`, que nada podía emitir).
 - **Columnas fuera del contrato:** si un export trae otras columnas, se guardan textuales en `source_extra` sin interpretarlas, y el preview las lista (`source_columns_without_contract`).
 - **Precio:** el export no dice a qué lista corresponde `precio`. La lista la fija el parámetro confirmado `commercial.store_sys_articles_price_list` (número de lista existente en `price_lists`). **Sin valor (default), los precios no se cargan:** quedan en el staging del job, el preview dice `prices.loaded = false` y se abre `commercial.product.prices_not_loaded`. Una lista que no existe tampoco carga (nunca se crea una lista desde un export). La confirmación usa la lista que anunció el preview. La decide un admin del módulo, con motivo y auditada (`commercial.config.articles_price_list_set`): `GET`/`PUT /api/v1/commercial/price-lists/articles-master` `{"list_number": n | null, "reason": "…"}`. Rige desde el próximo import o reproceso del maestro; no toca precios ya cargados.
 - **`precio` = Lista 1** (Enzo, 2026-11-05). STORE SYS no lo declara: se confirmó con el export real de ventas de octubre con importes (`codigo, descripcion, cantidad, final, rubro, vendedor, zona, fecha, lista_de_precios`). Comparando `final ÷ cantidad` con el `precio` del maestro, la mediana de la relación es 1,000 en Lista 1 (1,017 en Lista 2 y 0,971 en Lista 3), y 135 de 155 últimos precios cobrados con Lista 1 coinciden dentro de ±$0,05. Las diferencias son bonificaciones (líneas en $0), descuentos y redondeos. `commercial seed-config` lo deja como parámetro auditado (`app_settings` con el motivo, evento `commercial.config.articles_price_list_set`) **solo si nadie lo fijó**: una decisión posterior de un admin (otra lista o ninguna) no se deshace.
@@ -512,7 +522,7 @@ Alcance: solo `customer/STORE_SYS/customer`, en `sale_lines` y en `documents` (e
 - `platform.import.duplicate_file`, `invalid_row`, `missing_columns`;
 - `commercial.customer.without_zone`, `without_salesperson`, `missing_from_master`, `unresolved_code` (código STORE SYS sin mapping, desde comprobantes y ventas);
 - `commercial.seller.unmapped` (vendedor STORE SYS sin vincular);
-- `commercial.product.unknown` (código de ventas que no está en el maestro), `without_category`, `duplicate_code` (código repetido en el maestro), `missing_from_master` (info), `prices_not_loaded` (precio sin lista confirmada);
+- `commercial.product.unknown` (código de ventas que no está en el maestro), `without_category`, `source_category_conflict` (las ventas traen dos rubros, o uno distinto del establecido), `duplicate_code` (código repetido en el maestro), `missing_from_master` (info), `prices_not_loaded` (precio sin lista confirmada);
 - `commercial.sale_line.product_pending` (por job);
 - `commercial.zone.unconfigured`;
 - `commercial.document.unclassified_type`, `changed`;
@@ -563,6 +573,7 @@ Cómo se abre, se cuenta y se cierra cada código, y la pantalla Calidad: §7.1.
 | `seller.unmapped`, `axum_salesperson.unmapped` | warning | maestro, ventas / AXUM | `mapping:{id}` | el mapping se confirma o se excluye |
 | `axum_customer.unresolved`, `name_mismatch` | warning | AXUM | `axum_customer:{código}` | el mapping se decide |
 | `product.without_category` | warning | maestro de artículos | `product:{id}` | el artículo recibe categoría |
+| `product.source_category_conflict` | warning | ventas (o maestro de artículos con rubro) | `product:{id}` | solo una persona, después de revisar el rubro en STORE SYS (y clasificar a mano si hace falta) |
 | `product.unknown` | warning | ventas | `product_code:{código}` | un maestro de artículos posterior trae ese código (**F1.6, D2**). Las líneas ya cargadas siguen con `product_id` NULL: no se re‑resuelven, y su `sale_line.product_pending` sigue abierto hasta un reproceso. Son dos hechos distintos |
 | `product.duplicate_code` | error | maestro de artículos | `product_code:{código}` | un maestro posterior trae el código una sola vez (**corrección de F1.6**) |
 | `product.missing_from_master` | info | maestro de artículos | `product:{id}` | reaparece en un maestro |
@@ -640,6 +651,7 @@ Con esa base, `EXPLAIN ANALYZE` muestra un recorrido secuencial de 2 a 3 ms. Nin
 | Código | Enlace desde Calidad | Corrección |
 |---|---|---|
 | `product.without_category` | `/comercial/datos/maestros/productos/{entity_id}` | un admin asigna la categoría (`set_canonical`) |
+| `product.source_category_conflict` | `/comercial/datos/maestros/productos/{entity_id}` | una persona lo cierra después de revisar el rubro; si hace falta, clasifica el producto a mano |
 | `zone.unconfigured` | `/comercial/datos/maestros/zonas/{entity_id}` | un admin configura la zona (`configure_zone`) |
 | `document.unclassified_type` | `/comercial/datos/maestros/comprobantes?tipo={entity_id}` | un admin clasifica el tipo |
 | `no_purchase.reason_unmapped` | `/comercial/datos/maestros/motivos?motivo={id de reason:{id}}` | un admin le asigna categoría |
