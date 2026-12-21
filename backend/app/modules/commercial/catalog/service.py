@@ -163,9 +163,10 @@ def _observe_source_category(
 ) -> str:
     """What a source says the product's rubro is: `"adopted"` (the product had none and the source brings exactly
     one), `"same"` (it brings the one it already has) or `"conflict"` (two rubros, or another one: nothing changes and
-    an issue opens). The value is kept as the source writes it; `source_key` is only for the mapping."""
-    values = sorted(set(observed))
-    current = product.source_category
+    an issue opens). The value is kept as the source writes it; `source_key` is only for the mapping. A blank rubro
+    (empty or only spaces), observed or current, is no rubro: older articles imports could store an empty string."""
+    values = sorted({value for value in observed if value and value.strip()})
+    current = product.source_category if product.source_category and product.source_category.strip() else None
     if len(values) > 1 or (current is not None and values and current != values[0]):
         record_issue(
             db,

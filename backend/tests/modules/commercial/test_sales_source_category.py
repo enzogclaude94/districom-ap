@@ -9,7 +9,7 @@ is never undone, and the sale lines are never rewritten."""
 from datetime import date
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 import app.api.v1.router  # noqa: F401  (installs the modules: import types and quality codes)
@@ -231,3 +231,39 @@ def test_an_articles_source_with_another_rubro_does_not_change_it(db: Session, o
     [issue] = open_issues(db, CONFLICT, found.id)
     assert (issue.details["current"], issue.details["observed"]) == ("CERVEZAS", ["VINOS"])
     assert issue.details["origin"] == PRODUCTS
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_a_blank_current_rubro_counts_as_none(db: Session, operator: User, admin: User, blank: str) -> None:
+    """An older articles import could store an empty string: it is no rubro, so the sales' one is adopted."""
+    catalog.set_source_category(db, admin, source_category="AGUAS", category_id=category_id(db, "AGUAS"))
+    db.execute(update(Product).where(Product.source_code == "100").values(source_category=blank))
+    db.commit()
+    run(db, operator, sales(sale(100, 1, category="AGUAS")), SALES)
+    found = product(db, "100")
+    assert found.source_category == "AGUAS"
+    assert (found.canonical_category_id, found.category_origin) == (category_id(db, "AGUAS"), "SOURCE_MAPPING")
+    assert open_issues(db, CONFLICT, found.id) == []
+
+
+def test_two_rubros_over_a_blank_current_one_report_it_as_none(db: Session, operator: User) -> None:
+    db.execute(update(Product).where(Product.source_code == "100").values(source_category=" "))
+    db.commit()
+    run(db, operator, sales(sale(100, 1, category="AGUAS"), sale(100, 1, category="JUGOS", day=D22)), SALES)
+    found = product(db, "100")
+    assert found.source_category == " "  # nothing is picked, and nothing is written
+    [issue] = open_issues(db, CONFLICT, found.id)
+    assert (issue.details["current"], issue.details["observed"]) == (None, ["AGUAS", "JUGOS"])
+
+
+def test_a_repeated_conflict_is_recorded_again_without_changing_the_catalog(db: Session, operator: User) -> None:
+    """Idempotency is about the catalog's state: a reprocess with the same conflict leaves another trace."""
+    run(db, operator, sales(sale(100, 1, category="AGUAS", day=D22)), SALES, scope="FULL")
+    conflicting = sales(sale(100, 1, category="JUGOS"), sale(100, 1, category="JUGOS"))
+    run(db, operator, conflicting, SALES, scope="FULL")
+    run(db, operator, sales(*[sale(100, 1, category="JUGOS")] * 3), SALES, scope="FULL")  # same day, replaced
+    found = product(db, "100")
+    assert found.source_category == "AGUAS"
+    [issue] = open_issues(db, CONFLICT, found.id)
+    assert issue.occurrences == 2
+    assert [e.payload["products_in_conflict"] for e in adoption_events(db)] == [0, 1, 1]

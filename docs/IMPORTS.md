@@ -163,7 +163,8 @@ SUBIR → DETECTAR → ANALIZAR ─────────────► PREVI
   - **Dos rubros.** Si el archivo trae dos rubros distintos para el mismo producto, o uno distinto del que el producto ya tiene, no se elige ninguno y nada cambia. Se abre `commercial.product.source_category_conflict` por producto, con el rubro actual, los observados y el job. Solo una persona lo cierra.
   - **Nada se pisa.** Una clasificación manual se conserva: solo se registra el rubro como dato de fuente. Un rubro ya establecido no cambia, ni por ventas ni por un import de artículos sin rubro.
   - **Sin efectos colaterales.** Las ventas no crean productos. Las líneas (`sale_lines`), también las anteriores, no se reescriben.
-  - **Idempotencia.** Reimportar o reprocesar las mismas ventas no cambia nada: el producto ya tiene ese rubro.
+  - **Rubro vacío.** Un rubro actual `NULL`, vacío o con solo espacios cuenta como ausente: el producto adopta el de sus ventas. Un import de artículos anterior podía guardar una cadena vacía. Los rubros válidos se comparan y se guardan igual que siempre.
+  - **Idempotencia (del catálogo).** Reimportar o reprocesar las mismas ventas no cambia el estado del catálogo: el producto conserva el rubro, la categoría y la elegibilidad. No significa que no quede registro: si esas ventas traen un conflicto, cada import vuelve a sumar una ocurrencia al aviso abierto (o abre uno nuevo si alguien había cerrado el anterior) y deja otra vez el evento de auditoría con sus conteos.
   - **Auditoría.** Cada job que adopta o encuentra conflictos deja `commercial.catalog.source_categories_adopted` con los conteos (`products_adopted`, `products_classified`, `products_in_conflict`).
   - **Ventas ya cargadas.** El rubro se toma al confirmar. Para las ventas cargadas antes de esta regla, se aplica reprocesando ese job de ventas (§7.3) o con el próximo import.
 - **Idempotencia por período y scope.** Ver §5.3.
