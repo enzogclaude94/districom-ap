@@ -2,6 +2,8 @@
 
 > **Módulo:** Inteligencia Comercial (`commercial`). Las métricas de otros módulos, cuando existan, se documentan aparte.
 
+> v0.2.1 · 2026-12-26 (F2.2-PREP): §1.2 descripción de `COMP. INTERNO X` (P14) y §1.6 genéricos (D17/P10), sin cambios de cálculo.
+>
 > v0.2 · 2026-12-12 (F2.1). Reconciliada con el modelo canónico real de Fase 1 y con las decisiones D1–D16 de F2.0 (informe F2.0, aprobado por Enzo el 2026-12-12). La v0.1 (2026-10-02) describía tablas que no se construyeron (`sales`, `sale_items`, estados `VALID/CANCELLED`, rutas, canal, marcas); sus definiciones de fases posteriores se conservan en §5 como especificación futura, sin implementar.
 >
 > **Regla:** ningún KPI aparece en la interfaz si no está definido aquí. Cada métrica tiene un `id` estable que coincide con el registro en `backend/app/modules/commercial/analytics/metrics/`. El frontend nunca calcula métricas: muestra el valor, el numerador, el denominador, la comparación, la confiabilidad y la definición que devuelve la API (`/api/v1/commercial/analytics/…`).
@@ -16,7 +18,7 @@
 ### 1.2 Universo comercial y signo
 - La clase, el signo y la pertenencia al universo de un comprobante se leen de su `document_types` **vigente** al consultar: reclasificar un tipo (admin, con motivo y auditoría) cambia cómo se leen sus comprobantes sin reescribirlos.
 - Universo comercial = tipos con `commercial_universe = true`: `FACTURA A`, `FACTURA B` y `COMP. INTERNO X` (`INVOICE`, +1); `NOTA DE CREDITO A` (`CREDIT_NOTE`, −1); `DEVOLUCION X` (`RETURN`, −1); y cualquier otro tipo que un admin clasifique dentro.
-- `COMP. INTERNO X` es el **ticket de mostrador a Consumidor Final** (Enzo, 2026-12-12, D1 de F2.0): aunque STORE SYS lo llame «comprobante interno», es una venta real. La siembra lo clasifica así en instalaciones nuevas; en una base donde el tipo ya existía `UNCLASSIFIED`, lo reclasifica un admin en *Maestros › Comprobantes* (la siembra nunca pisa una fila existente).
+- `COMP. INTERNO X` es un **comprobante X de venta, emitido a Consumidor Final o a clientes identificados** (Enzo, 2026-12-12, D1 de F2.0; descripción corregida el 2026-12-16, P14: antes decía «ticket de mostrador a Consumidor Final»). Aunque STORE SYS lo llame «comprobante interno», es una venta real; la corrección no cambia su clase, signo ni universo. La siembra lo clasifica así en instalaciones nuevas; en una base donde el tipo ya existía `UNCLASSIFIED`, lo reclasifica un admin en *Maestros › Comprobantes* (la siembra nunca pisa una fila existente).
 - `FACTURA` sin letra (punto de venta 0000, neto 0) queda `UNCLASSIFIED`, fuera del universo, y se informa en calidad (D2).
 - **Anulaciones:** semántica desconocida (D3). No hay estado `CANCELLED` ni se infieren anulaciones hasta tener un export real que muestre cómo las representa STORE SYS.
 
@@ -30,7 +32,7 @@ Comprobante del universo con `document_class = 'INVOICE'` y `net_amount > 0` (in
 Un cliente **compró** en un período si tiene al menos un comprobante de venta (§1.4) con `customer_id` resuelto en ese período. Las NC no generan compra; un cliente con factura y NC que la anula totalmente **sí** cuenta como comprador en el período de la factura (decisión conservadora de v0.1, se mantiene).
 
 ### 1.6 Cliente genérico
-`customers.is_generic = true` (Consumidor Final). Sus ventas cuentan en los totales de dinero; se excluye de todo conteo y promedio por cliente. **Pendiente D17:** los códigos reales de Consumidor Final se confirman antes de F2.3; por eso `money.avg_per_buyer` y las métricas de clientes no se publican en F2.1.
+`customers.is_generic = true` (Consumidor Final). Sus ventas cuentan en los totales de dinero; se excluye de todo conteo y promedio por cliente. **D17 decidido** (Enzo, 2026-12-16, P10 de F2.2-PREP): son genéricos los clientes STORE SYS 40, 42, 9999, 10025 y 4099. El 820 (cliente mayorista) **no** es genérico por ahora y queda pendiente. La decisión está **aprobada y sin ejecutar**: un admin marca `is_generic` en *Maestros › Clientes*, con motivo (`docs/RUNBOOK_MAESTROS_COMERCIAL.md` §6); nada lo marca solo. `money.avg_per_buyer` y las métricas de clientes siguen sin publicarse hasta F2.3.
 
 ### 1.7 Atribución
 - El dinero **no se atribuye** a vendedor ni zona en Fase 2 (D5): los comprobantes no los traen y la historia de asignaciones empieza en la primera foto del maestro.

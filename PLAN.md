@@ -1,7 +1,7 @@
 # PLAN — DistriCom · Plataforma de Inteligencia Comercial
 
-> Estado del documento: **v0.6 — Fase 0 DONE; plataforma modular DONE; Fase 1 de Comercial DONE (F1.0–F1.8 aprobados y mergeados, 2026-12-09); Fase 2 IN_PROGRESS (F2.0 y F2.1 DONE; F2.2 sin autorizar)**
-> Última actualización: 2026-12-09 (secciones de Comercial; las de Rendiciones las mantiene su hilo)
+> Estado del documento: **v0.6 — Fase 0 DONE; plataforma modular DONE; Fase 1 de Comercial DONE (F1.0–F1.8 aprobados y mergeados, 2026-12-09); Fase 2 IN_PROGRESS (F2.0 y F2.1 DONE; F2.2-PREP IN_PROGRESS; F2.2 sin autorizar)**
+> Última actualización: 2026-12-26 (secciones de Comercial; las de Rendiciones las mantiene su hilo)
 > Fuente de requisitos: prompt maestro adjunto por Enzo (`message.md`, 165 secciones).
 
 ---
@@ -31,6 +31,20 @@
 **Fase 1 — DONE** (2026-12-09, PR #99). Diseño F1.0 aprobado por Enzo el 2026-10-30 (ADR 014, `docs/IMPORTS.md`); implementada por subfases F1.1–F1.8, cada una con su PR y aprobación (§11, `ROADMAP.md`).
 
 **Fase 2 — IN_PROGRESS** (autorizada por Enzo el 2026-12-11). F2.0 (contrato del Dashboard: auditoría de `METRICS.md` contra el modelo real y decisiones D1–D17) DONE y aprobada el 2026-12-12; F2.1 (núcleo analítico y métricas de dinero, `METRICS.md` v0.2) DONE: PR #102 aprobado y mergeado el 2026-12-14. F2.2 espera autorización; antes se preparan los productos, categorías y vendedores reales para no medir volumen sobre datos sin clasificar. Subfases F2.1–F2.5 en `ROADMAP.md`. Pendiente D17: códigos reales de Consumidor Final, antes de F2.3.
+
+**F2.2-PREP — IN_PROGRESS.** Enzo decidió P1–P14 el 2026-12-16 y aprobó el plan de preinicio el 2026-12-26 (herramienta E1-a). Se separa lo aprobado de lo ejecutado:
+
+| Decisión | Aprobado | Ejecutado |
+|---|---|---|
+| P2: el producto adopta el rubro de sus ventas | 2026-12-16 | Código en main (PR #104, 2026-12-21) |
+| P1 (7 mappings), P3 (67 por descripción, solo sin categoría), P4, P5, P6 (10 una por una), P7 (`NO_ANALITICO`) | 2026-12-16 | Herramienta implementada (`commercial apply-masters-decisions`); **sin ejecutar en producción** |
+| P14: nota de `COMP. INTERNO X` | 2026-12-16 | Siembra corregida (nuevas y existentes con el texto viejo exacto); **sin ejecutar en producción** |
+| P8, P9: vendedores y AXUM 01/02/40, solo si el empleado existe | 2026-12-16 | Sin ejecutar (manual en *Maestros › Mapeos*) |
+| P10 / D17: genéricos 40, 42, 9999, 10025, 4099; 820 pendiente | 2026-12-16 | Sin ejecutar (manual en *Maestros › Clientes*) |
+| P11: reexportar el maestro de artículos | 2026-12-16 | Pendiente (Enzo en STORE SYS) |
+| P12 (zona en WARNING), P13 (lista `NOT_APPLICABLE`), D9 (unidades según STORE SYS) | 2026-12-16 | Sin acción; P13 ya en código |
+
+Las cuatro clases de línea de venta para la calidad de F2.2 (elegible, excluida a propósito, sin clasificar, código desconocido; las excluidas a propósito fuera del denominador de cobertura) quedaron aprobadas el 2026-12-26, sujetas al tratamiento explícito de denominadores en cero; se escriben en `METRICS.md` en el PR de F2.2. Orden de ejecución y controles en `docs/RUNBOOK_MAESTROS_COMERCIAL.md`; las muestras históricas solo validan formatos y nunca se cargan solas como historia productiva.
 
 ---
 
@@ -129,7 +143,7 @@ Ninguna modificación cambia el alcance funcional.
 | D1 | ~~¿Repo nuevo o existente?~~ **Resuelto:** `districom-ap`. | — | — |
 | D2 | Exports reales de AXUM y STORE SYS. | **Recibidos (2026-11-11):** clientes, ventas (1 día y octubre), comprobantes y maestro de artículos de STORE SYS; AXUM «Compró / No compró» de octubre (XLSX, ADR 018). | F1.3 (artículos) y F1.4 (AXUM). |
 | D3 | ¿AXUM y STORE SYS comparten código de cliente / producto? | **Decidido (D‑B, 2026-10-30):** espacios independientes hasta comprobarlo con muestras. | — |
-| D4 | ¿Cómo se registran NC y devoluciones en STORE SYS? ¿Importes con o sin IVA? | Comprobantes separados; `netosa` sin signo y `total` con signo; signo canónico por `document_types`. Clasificación confirmada por Enzo (2026-11-03) y sembrada en F1.2. **2026-12-12 (F2.0, D1):** `COMP. INTERNO X` = ticket de mostrador a Consumidor Final → `INVOICE` +1, dentro del universo (siembra de F2.1; en bases existentes lo reclasifica un admin con motivo). `FACTURA` sin letra queda `UNCLASSIFIED` y se informa en calidad (D2). Anulaciones: semántica desconocida, sin estado `CANCELLED` (D3). | Siembra de `document_types` (F1.2). |
+| D4 | ¿Cómo se registran NC y devoluciones en STORE SYS? ¿Importes con o sin IVA? | Comprobantes separados; `netosa` sin signo y `total` con signo; signo canónico por `document_types`. Clasificación confirmada por Enzo (2026-11-03) y sembrada en F1.2. **2026-12-12 (F2.0, D1):** `COMP. INTERNO X` → `INVOICE` +1, dentro del universo; es un comprobante X de venta, a Consumidor Final o a clientes identificados (descripción corregida por P14, 2026-12-16) (siembra de F2.1; en bases existentes lo reclasifica un admin con motivo). `FACTURA` sin letra queda `UNCLASSIFIED` y se informa en calidad (D2). Anulaciones: semántica desconocida, sin estado `CANCELLED` (D3). | Siembra de `document_types` (F1.2). |
 | D5 | Desfase típico pedido → factura en preventa. | 2 días. | Conversión facturada. |
 | D6 | ¿Cómo se distingue boca de expendio en STORE SYS? | Regla configurable de mapping. **2026-12-12 (F2.0, D7):** fuera de Fase 2; no se infiere canal. | Se decide en la fase que lo use (DATA_MODEL §6.4). |
 | D7 | Hosting objetivo (VPS propio, cloud, on‑premise). | Docker Compose en un VPS. | Fase 0 (deploy), no bloquea desarrollo local. |
