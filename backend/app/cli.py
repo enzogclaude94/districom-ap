@@ -10,6 +10,10 @@ Each command prints the job's id, status and counters as JSON, never row values.
 
 `commercial seed-config` (F1.2) loads the commercial configuration Enzo confirmed (zone rules, price lists, document
 types, no-purchase reasons): it only inserts what is missing, never changes a row an admin edited.
+`commercial seed-config` also corrects, once, the note of `COMP. INTERNO X` when it still has the old exact text (P14).
+`commercial apply-masters-decisions --file ... --email ... (--dry-run | --plan-token ... --reason ...)` (E1-a)
+applies an approved file of masters decisions: the dry-run writes nothing and prints one outcome per decision and the
+plan token; the apply, with that token, runs everything in one transaction or nothing (`catalog/decisions.py`).
 `commercial demo --email ... [--seed N --customers N --products N]` (F1.8) loads a reproducible synthetic month
 through the real import pipelines, on a database without imports; it prints the fingerprint of the result.
 
@@ -179,9 +183,54 @@ def _commercial(args: argparse.Namespace) -> int:
 
     if args.action == "demo":
         return _demo(args)
+    if args.action == "apply-masters-decisions":
+        return _masters_decisions(args)
     with _session() as db:
         result = seed_config(db)
-    sys.stdout.write(json.dumps({"inserted": vars(result)}) + "\n")
+    inserted = {k: v for k, v in vars(result).items() if k != "document_type_notes"}
+    sys.stdout.write(
+        json.dumps({"inserted": inserted, "corrected": {"document_type_notes": result.document_type_notes}}) + "\n"
+    )
+    return 0
+
+
+def _masters_decisions(args: argparse.Namespace) -> int:
+    """Prints the report (product codes and descriptions of the file) on stdout, never to the log."""
+    import app.api.v1.router  # noqa: F401  (composition root: installs the modules)
+    from app.modules.commercial.catalog import decisions
+
+    try:
+        loaded = decisions.load_file(Path(args.file).read_bytes())
+    except OSError as exc:
+        logger.error("masters_decisions_failed", extra={"reason": type(exc).__name__})
+        return 1
+    except decisions.DecisionsFileError as exc:
+        sys.stdout.write(json.dumps({"mode": "invalid", "problems": exc.problems}, ensure_ascii=False) + "\n")
+        return 1
+    with _session() as db:
+        user = db.scalar(select(User).where(User.email == args.email, User.active.is_(True)))
+        if user is None:
+            logger.error("masters_decisions_failed", extra={"reason": "unknown or inactive user"})
+            return 1
+        try:
+            decisions.require_admin(user)
+            if args.dry_run:
+                result = decisions.plan(db, loaded)
+                db.rollback()
+                mode = "dry-run"
+            else:
+                result = decisions.apply(db, user, loaded, plan_token=args.plan_token, reason=args.reason or "")
+                mode = "applied" if result.changes() else "no-changes"
+        except decisions.DecisionsFileError as exc:
+            sys.stdout.write(json.dumps({"mode": "invalid", "problems": exc.problems}, ensure_ascii=False) + "\n")
+            return 1
+        except AppError as exc:
+            logger.error("masters_decisions_failed", extra={"reason": exc.code})
+            sys.stdout.write(
+                json.dumps({"mode": "refused", "code": exc.code, "message": exc.message}, ensure_ascii=False) + "\n"
+            )
+            return 3 if exc.code == "masters_plan_changed" else 1
+    sys.stdout.write(json.dumps(decisions.summary(result, mode=mode), ensure_ascii=False) + "\n")
     return 0
 
 
@@ -257,6 +306,18 @@ def main(argv: list[str] | None = None) -> int:
         "demo", help="Cargar una demo sintética reproducible por los pipelines reales (base sin importaciones)"
     )
     demo.add_argument("--email", required=True, help="Usuario que importa y decide (admin del módulo)")
+    masters = commercial_actions.add_parser(
+        "apply-masters-decisions",
+        help="Aplicar un archivo aprobado de decisiones de maestros (P1, P3 a P7): primero --dry-run, después el token",
+    )
+    masters.add_argument("--file", required=True, help="Archivo JSON de decisiones (no se versiona en el repo)")
+    masters.add_argument("--email", required=True, help="Administrador de Comercial que aplica")
+    mode = masters.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true", help="Validar y simular, sin escribir nada")
+    mode.add_argument(
+        "--plan-token", help="Token del dry-run revisado; si el archivo o los datos cambiaron, se rechaza"
+    )
+    masters.add_argument("--reason", default=None, help="Motivo (obligatorio al aplicar)")
     demo.add_argument("--seed", type=int, default=1)
     demo.add_argument("--customers", type=int, default=300)
     demo.add_argument("--products", type=int, default=80)
