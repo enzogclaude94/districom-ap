@@ -129,12 +129,13 @@ def comp_interno(db: Session) -> DocumentType:
 # --- 4 and 6: the seed -----------------------------------------------------------------------------------------------
 
 
-def test_seed_classifies_comp_interno_as_a_counter_sale_on_a_new_installation(db: Session) -> None:
+def test_seed_classifies_comp_interno_as_a_sale_on_a_new_installation(db: Session) -> None:
     seed_config(db)
     found = comp_interno(db)
     assert (found.document_class, found.sign, found.commercial_universe) == ("INVOICE", 1, True)
     assert found.notes is not None
-    assert "ticket de mostrador a Consumidor Final" in found.notes
+    # P14 (Enzo, 2026-12-16): a sale X voucher, to Consumidor Final or to identified customers.
+    assert "comprobante X de venta, emitido a Consumidor Final o a clientes identificados" in found.notes
     assert found.decided_at is not None
     without_letter = db.scalars(select(DocumentType).where(DocumentType.source_name == "FACTURA")).one()
     assert (without_letter.document_class, without_letter.sign, without_letter.commercial_universe) == (
