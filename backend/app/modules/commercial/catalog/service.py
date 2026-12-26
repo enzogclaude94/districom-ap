@@ -219,10 +219,17 @@ def adopt_source_categories(
 
 
 def set_source_category(
-    db: Session, actor: User, *, source_category: str, category_id: int, source_system: str = STORE_SYS
+    db: Session,
+    actor: User,
+    *,
+    source_category: str,
+    category_id: int,
+    source_system: str = STORE_SYS,
+    commit: bool = True,
 ) -> SourceCategoryMapping:
     """Map a source rubro to a category (create or change), and give that category to the products of the rubro
-    that have none yet. Products already classified, by an earlier mapping or by hand, keep theirs."""
+    that have none yet. Products already classified, by an earlier mapping or by hand, keep theirs.
+    `commit=False` leaves the transaction to the caller (a batch that must apply all or nothing)."""
     key = source_key(source_category)
     if not key:
         raise AppError(422, "invalid_source_category", "Indicá el rubro de origen.")
@@ -270,6 +277,9 @@ def set_source_category(
         before=before,
         after={"category_id": category.id, "products_classified": applied},
     )
+    if not commit:
+        db.flush()
+        return row
     db.commit()
     db.refresh(row)
     return row
@@ -313,10 +323,12 @@ def set_canonical(
     *,
     reason: str | None,
     expected_updated_at: datetime | None = None,
+    commit: bool = True,
 ) -> Product:
     """An admin's decision on what DistriCom says of a product. Keys present in `changes` are applied:
     `category_id` (None removes it), `product_kind`, `analytics_eligible` (needs a category), `family_id`
-    (None removes it), `active`. Audited with a reason; no import undoes it."""
+    (None removes it), `active`. Audited with a reason; no import undoes it. `commit=False` leaves the
+    transaction to the caller (a batch that must apply all or nothing)."""
     product = db.scalars(select(Product).where(Product.id == product_id).with_for_update()).first()
     if product is None:
         raise AppError(404, "product_not_found", "Ese producto no existe.")
@@ -367,6 +379,9 @@ def set_canonical(
             resolve_open(db, WITHOUT_CATEGORY, f"product:{product.id}", user_id=actor.id, note="Categoría asignada")
         else:
             _flag_without_category(db, product, None)
+    if not commit:
+        db.flush()
+        return product
     db.commit()
     db.refresh(product)
     return product

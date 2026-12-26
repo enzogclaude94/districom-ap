@@ -195,6 +195,7 @@ def test_seed_config_cli_only_adds_what_is_missing(capsys, db: Session) -> None:
     assert cli(["commercial", "seed-config"]) == 0
     again = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert set(again["inserted"].values()) == {0}
+    assert again["corrected"] == {"document_type_notes": 0}  # P14: nothing to correct on a new installation
 
 
 # --- customer privacy (Enzo 2026-11-04): CUIT, address and phone only for operator and admin -------------------

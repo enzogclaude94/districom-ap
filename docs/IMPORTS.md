@@ -202,7 +202,7 @@ SUBIR → DETECTAR → ANALIZAR ─────────────► PREVI
 | `FACTURA A`, `FACTURA B` | 11 | `INVOICE` | Sí | A confirmar |
 | `NOTA DE CREDITO A` | 1 (total negativo) | `CREDIT_NOTE` (signo −1) | Sí | A confirmar |
 | `DEVOLUCION X` | 11 (total negativo) | `RETURN` (signo −1) | Sí | A confirmar |
-| `COMP. INTERNO X` | 78 (incluye Consumidor Final) | `INVOICE` +1: ticket de mostrador a Consumidor Final | Sí | Confirmado por Enzo (2026-12-12, D1 de F2.0) |
+| `COMP. INTERNO X` | 78 (incluye Consumidor Final) | `INVOICE` +1: comprobante X de venta, a Consumidor Final o a clientes identificados (P14, 2026-12-16) | Sí | Confirmado por Enzo (2026-12-12, D1 de F2.0) |
 | `RECIBOS X` | 72 (neto 0) | `RECEIPT` (cobranza) | No | A confirmar |
 | `VALE PERSONAL V` | 3 (neto 0; `codcli` que no coincide con el maestro, a confirmar en S3) | `EMPLOYEE_VOUCHER` | No | A confirmar |
 | `FACTURA` sin letra, punto de venta `0000` | 2 (neto 0, total > 0) | `UNCLASSIFIED` | No | A confirmar |
