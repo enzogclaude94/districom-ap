@@ -208,7 +208,7 @@ def test_references_to_categories_are_checked(db: Session, admin: User, raw: byt
 def test_the_dry_run_writes_nothing_and_its_token_is_stable(db: Session, admin: User) -> None:
     before_events, before = events(db), [state(db, c) for c in PRODUCTS]
     first = dry_run(db, decisions_file())
-    assert first.counts() == {"applied": 8, "unchanged": 0, "missing": 0, "mismatch": 0, "conflict": 0}
+    assert first.counts() == {"applied": 8, "via_p1": 0, "unchanged": 0, "missing": 0, "mismatch": 0, "conflict": 0}
     assert dry_run(db, decisions_file()).plan_token == first.plan_token
     assert events(db) == before_events
     assert [state(db, c) for c in PRODUCTS] == before
@@ -325,8 +325,8 @@ def test_p3_acts_only_on_products_without_category(db: Session, admin: User) -> 
         categories=[],
     )
     result = run(db, admin, raw)
-    # 10 got GASEOSAS from the file's own rubro mapping first: classified by the source, P3 does not apply.
-    assert statuses(result) == {"GASEOSAS": "applied", "10": "unchanged", "21": "conflict", "20": "applied"}
+    # 10 got GASEOSAS from the file's own rubro mapping first: P3 does not apply, and the report says P1 changed it.
+    assert statuses(result) == {"GASEOSAS": "applied", "10": "via_p1", "21": "conflict", "20": "applied"}
     assert state(db, "10")[:2] == ("GASEOSAS", "SOURCE_MAPPING")
     assert state(db, "21")[:2] == ("VINOS", "MANUAL")
 
@@ -437,6 +437,170 @@ def test_the_cli_dry_run_then_apply_with_its_token(  # type: ignore[no-untyped-d
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["mode"] == "invalid"
 
 
+# --- R01: a kind that may have been set by hand -------------------------------------------------------------------
+
+
+def _p7(code: str, kind: str = "CONTAINER", **extra: Any) -> bytes:
+    return decisions_file([product(code, "NO_ANALITICO", "P7", product_kind=kind, **extra)], mappings=[])
+
+
+def test_p7_does_not_replace_a_hand_kind_on_a_product_without_category(db: Session, admin: User) -> None:
+    catalog.set_canonical(db, admin, _id(db, "30"), {"product_kind": "MERCH"}, reason="Tipo a mano")
+    assert state(db, "30") == (None, "NONE", False, "NONE", "MERCH")
+    result = run(db, admin, _p7("30"))
+    assert statuses(result)["30"] == "conflict"
+    assert "posiblemente fijado a mano" in next(o.detail for o in result.outcomes if o.key == "30")
+    assert state(db, "30")[4] == "MERCH"
+    named = {"category": None, "product_kind": "MERCH", "analytics_eligible": False}
+    assert statuses(run(db, admin, _p7("30", replaces_manual=named)))["30"] == "applied"
+    assert state(db, "30") == ("NO_ANALITICO", "MANUAL", False, "CATEGORY_DEFAULT", "CONTAINER")
+
+
+def test_p7_does_not_replace_a_hand_kind_on_a_product_classified_by_its_rubro(db: Session, admin: User) -> None:
+    run(db, admin, decisions_file([], categories=[]))  # P1: 10 and 11 get GASEOSAS from their rubro
+    catalog.set_canonical(db, admin, _id(db, "10"), {"product_kind": "MERCH"}, reason="Tipo a mano")
+    catalog.set_canonical(db, admin, _id(db, "11"), {"product_kind": "MERCH"}, reason="Tipo a mano")
+    catalog.set_canonical(db, admin, _id(db, "11"), {"product_kind": "PRODUCT"}, reason="Vuelve al default, a mano")
+    assert state(db, "10") == ("GASEOSAS", "SOURCE_MAPPING", True, "CATEGORY_DEFAULT", "MERCH")
+    assert state(db, "11")[1:] == ("SOURCE_MAPPING", True, "CATEGORY_DEFAULT", "PRODUCT")
+    raw = decisions_file(
+        [
+            product("10", "NO_ANALITICO", "P7", product_kind="COMBO"),
+            product("11", "NO_ANALITICO", "P7", product_kind="COMBO"),
+        ],
+        mappings=[],
+    )
+    # 11's kind equals its category's default, but an audited edit set it by hand: protected all the same.
+    assert statuses(run(db, admin, raw)) == {"NO_ANALITICO": "applied", "10": "conflict", "11": "conflict"}
+    assert (state(db, "10")[4], state(db, "11")[4]) == ("MERCH", "PRODUCT")
+    named = {"category": "GASEOSAS", "product_kind": "MERCH", "analytics_eligible": True}
+    stale = {"category": "GASEOSAS", "product_kind": "PRODUCT", "analytics_eligible": True}
+    raw = decisions_file(
+        [
+            product("10", "NO_ANALITICO", "P7", product_kind="COMBO", replaces_manual=named),
+            product("11", "NO_ANALITICO", "P7", product_kind="COMBO", replaces_manual=named),  # not its state
+        ],
+        mappings=[],
+    )
+    assert statuses(run(db, admin, raw)) == {"NO_ANALITICO": "unchanged", "10": "applied", "11": "conflict"}
+    assert state(db, "10") == ("NO_ANALITICO", "MANUAL", False, "CATEGORY_DEFAULT", "COMBO")
+    raw = decisions_file(
+        [product("11", "NO_ANALITICO", "P7", product_kind="COMBO", replaces_manual=stale)], mappings=[]
+    )
+    assert statuses(run(db, admin, raw))["11"] == "applied"
+
+
+def test_p7_still_sets_an_automatic_kind(db: Session, admin: User) -> None:
+    run(db, admin, decisions_file([], categories=[]))  # 10: GASEOSAS by its rubro, kind PRODUCT from the category
+    assert state(db, "10")[4] == "PRODUCT"
+    raw = decisions_file(
+        [
+            product("10", "NO_ANALITICO", "P7", product_kind="COMBO"),
+            product("31", "NO_ANALITICO", "P7", product_kind="COMBO"),
+        ],
+        mappings=[],
+    )
+    assert statuses(run(db, admin, raw)) == {"NO_ANALITICO": "applied", "10": "applied", "31": "applied"}
+    assert state(db, "10") == ("NO_ANALITICO", "MANUAL", False, "CATEGORY_DEFAULT", "COMBO")
+    assert state(db, "31") == ("NO_ANALITICO", "MANUAL", False, "CATEGORY_DEFAULT", "COMBO")  # was UNCLASSIFIED
+    assert run(db, admin, raw).changes() == 0
+
+
+# --- R02: P1's indirect effects -----------------------------------------------------------------------------------
+
+
+def test_the_dry_run_lists_every_product_p1_classifies(db: Session, admin: User) -> None:
+    raw = decisions_file([product("10", "GASEOSAS", "P5"), product("20", "VINOS", "P3")], categories=[])
+    result = dry_run(db, raw)
+    assert [(e.code, e.source_category, e.category) for e in result.effects] == [
+        ("10", "GASEOSAS", "GASEOSAS"),
+        ("11", "GASEOSAS", "GASEOSAS"),  # in no product decision: listed all the same
+    ]
+    effect = result.effects[0]
+    assert effect.before == {
+        "category": None,
+        "category_origin": "NONE",
+        "analytics_eligible": False,
+        "product_kind": "UNCLASSIFIED",
+    }
+    assert effect.expected == {
+        "category": "GASEOSAS",
+        "category_origin": "SOURCE_MAPPING",
+        "analytics_eligible": True,
+        "product_kind": "PRODUCT",
+    }
+    ten = next(o for o in result.outcomes if o.key == "10")
+    assert (ten.status, ten.before, ten.expected) == ("via_p1", effect.before, effect.expected)
+    assert "P1 lo clasifica" in ten.detail
+    assert result.as_json()["p1_effects_count"] == 2
+    assert result.blocked == []
+    run(db, admin, raw)
+    again = dry_run(db, raw)
+    assert again.effects == []
+    assert statuses(again)["10"] == "unchanged"
+
+
+def test_a_mismatch_on_a_product_p1_changes_blocks_the_plan(db: Session, admin: User) -> None:
+    wrong = {**product("11", "JUGOS"), "description": "OTRA DESCRIPCION"}
+    raw = decisions_file([wrong], categories=[])
+    result = dry_run(db, raw)
+    assert statuses(result)["11"] == "mismatch"
+    eleven = next(o for o in result.outcomes if o.key == "11")
+    assert "P1 lo clasifica" in eleven.detail
+    assert eleven.expected is not None
+    assert eleven.expected["category"] == "GASEOSAS"  # never reported as untouched
+    assert len(result.blocked) == 1
+    assert "11" in result.blocked[0]
+    before = events(db)
+    with pytest.raises(decisions.PlanBlockedError):
+        decisions.apply(db, admin, decisions.load_file(raw), plan_token=result.plan_token, reason="x")
+    assert events(db) == before
+    assert db.scalar(select(func.count()).select_from(SourceCategoryMapping)) == 0
+    assert state(db, "11")[0] is None
+
+
+def test_an_explicit_and_exact_authorization_lets_p1_change_that_product(db: Session, admin: User) -> None:
+    wrong = {**product("11", "JUGOS"), "description": "OTRA DESCRIPCION"}
+
+    def with_accepted(description: str) -> bytes:
+        mapping = {
+            "decision": "P1",
+            "source_category": "GASEOSAS",
+            "category": "GASEOSAS",
+            "accepts_effects": [{"code": "11", "description": description}],
+        }
+        return decisions_file([wrong], categories=[], mappings=[mapping])
+
+    assert dry_run(db, with_accepted("JUGO PRUEBA DURAZNO")).blocked  # not its description in the master: blocked
+    raw = with_accepted(PRODUCTS["11"][0])
+    result = run(db, admin, raw)
+    assert result.blocked == []
+    assert statuses(result) == {"GASEOSAS": "applied", "11": "mismatch"}
+    assert state(db, "11")[:2] == ("GASEOSAS", "SOURCE_MAPPING")  # P1's effect, authorized; its own P4 not applied
+
+
+def test_a_conflict_on_a_product_p1_changes_blocks_the_plan(db: Session, admin: User) -> None:
+    named = {"category": None, "product_kind": "UNCLASSIFIED", "analytics_eligible": False}
+    raw = decisions_file([product("10", "JUGOS", replaces_manual=named)], categories=[])
+    result = dry_run(db, raw)
+    assert statuses(result)["10"] == "conflict"
+    assert result.blocked
+    with pytest.raises(decisions.PlanBlockedError):
+        decisions.apply(db, admin, decisions.load_file(raw), plan_token=result.plan_token, reason="x")
+
+
+def test_an_authorization_for_a_product_p1_does_not_classify_is_refused(db: Session, admin: User) -> None:
+    mapping = {
+        "decision": "P1",
+        "source_category": "GASEOSAS",
+        "category": "GASEOSAS",
+        "accepts_effects": [{"code": "20", "description": PRODUCTS["20"][0]}],
+    }
+    result = dry_run(db, decisions_file([], categories=[], mappings=[mapping]))
+    assert result.blocked
+    assert "20" in result.blocked[0]
+
+
 # --- P14 --------------------------------------------------------------------------------------------------------
 
 
@@ -472,3 +636,16 @@ def test_p14_corrects_only_the_old_exact_note_once(db: Session) -> None:
     db.commit()
     assert seed_config(db).document_type_notes == 0  # someone else's note is never touched
     assert _comp(db).notes == "Nota escrita por un admin"
+
+
+def test_the_cli_refuses_a_blocked_plan(db: Session, admin: User, tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+    path = tmp_path / "decisiones.json"
+    path.write_bytes(decisions_file([{**product("11", "JUGOS"), "description": "OTRA"}], categories=[]))
+    base = ["commercial", "apply-masters-decisions", "--file", str(path), "--email", admin.email]
+    assert cli([*base, "--dry-run"]) == 0
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert len(report["blocked"]) == 1
+    assert [e["code"] for e in report["p1_effects"]] == ["10", "11"]
+    assert cli([*base, "--plan-token", report["plan_token"], "--reason", "x"]) == 4
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["code"] == "masters_plan_blocked"
+    assert db.scalar(select(func.count()).select_from(SourceCategoryMapping)) == 0

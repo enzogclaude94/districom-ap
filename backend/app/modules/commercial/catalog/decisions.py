@@ -22,6 +22,15 @@ Per product, by exact code and expected description:
 - P4-P7 classify a product without category or with one from a rubro mapping. A product classified by hand keeps its
   decision unless the file names its exact current state in `replaces_manual`.
 - Eligibility decided by hand is kept; a kind is only set by P7, which also requires the product to end not eligible.
+- A kind that may have been set by hand is kept too (R01): there is no origin column for the kind, so a kind counts
+  as automatic only while it is UNCLASSIFIED or the default of the product's category, and no audited edit changed
+  it by hand. P7 replaces any other kind only when the file names the product's exact state in `replaces_manual`.
+
+P1's indirect effects (R02): every product a new rubro mapping classifies is listed in the dry-run with its state
+before and the state expected. A product decision fulfilled by that mapping is reported `via_p1`, never `unchanged`.
+When P1 changes a product whose own decision is a mismatch or a conflict, the plan is blocked (`blocked`): the apply
+refuses until the file is fixed, or until the mapping names that product (code and current description) in
+`accepts_effects`, which authorizes exactly that effect.
 """
 
 import hashlib
@@ -41,6 +50,7 @@ from app.modules.commercial.catalog.models import Product
 from app.modules.commercial.config import service as config
 from app.modules.commercial.config.models import PRODUCT_KINDS, ProductCategory, SourceCategoryMapping
 from app.modules.commercial.config.service import source_key
+from app.platform.audit.models import AuditEvent
 from app.platform.audit.service import record_event
 from app.platform.auth.access import module_role
 from app.platform.auth.models import User
@@ -52,9 +62,11 @@ PRODUCT_DECISIONS = ("P3", "P4", "P5", "P6", "P7")
 P7_KINDS = tuple(k for k in PRODUCT_KINDS if k not in ("PRODUCT", "UNCLASSIFIED"))
 CATEGORY_CODE = re.compile(r"^[A-Z0-9_]{1,40}$")
 
-# Outcomes, in Enzo's words: applied, no change, does not exist, description mismatch, conflict.
+# Outcomes, in Enzo's words: applied, no change, does not exist, description mismatch, conflict; plus via_p1: the
+# decision changes nothing by itself, but a new rubro mapping of this plan does change the product (R02).
 APPLIED, UNCHANGED, MISSING, MISMATCH, CONFLICT = "applied", "unchanged", "missing", "mismatch", "conflict"
-STATUSES = (APPLIED, UNCHANGED, MISSING, MISMATCH, CONFLICT)
+VIA_P1 = "via_p1"
+STATUSES = (APPLIED, VIA_P1, UNCHANGED, MISSING, MISMATCH, CONFLICT)
 
 
 # --- the file ---------------------------------------------------------------------------------------------------
@@ -85,10 +97,27 @@ class CategoryDecision(_Strict):
         return value
 
 
+class AcceptedEffect(_Strict):
+    """A product this mapping may classify although its own decision is a mismatch or a conflict, named by its code
+    and its current description in the master: the authorization holds only for that exact product."""
+
+    code: str = Field(min_length=1, max_length=40)
+    description: str = Field(min_length=1, max_length=300)
+
+    @field_validator("code", "description")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        cleaned = _clean(value)
+        if not cleaned:
+            raise ValueError("vacío")
+        return cleaned
+
+
 class MappingDecision(_Strict):
     decision: Literal["P1"]
     source_category: str = Field(min_length=1, max_length=120)
     category: str
+    accepts_effects: list[AcceptedEffect] = Field(default_factory=list)
 
     @field_validator("source_category")
     @classmethod
@@ -162,6 +191,9 @@ def load_file(raw: bytes) -> LoadedFile:
     _duplicates(problems, "categoría", [c.code for c in content.categories])
     _duplicates(problems, "rubro", [source_key(m.source_category) for m in content.source_category_mappings])
     _duplicates(problems, "producto", [p.code for p in content.products])
+    _duplicates(
+        problems, "efecto aceptado", [a.code for m in content.source_category_mappings for a in m.accepts_effects]
+    )
     for p in content.products:
         where = f"producto {p.code}"
         if p.decision == "P7":
@@ -210,6 +242,7 @@ class ProductState:
     analytics_eligible: bool
     eligibility_origin: str
     product_kind: str
+    kind_by_hand: bool = False  # an audited edit changed the kind without giving a new category (R01)
 
 
 @dataclass
@@ -234,6 +267,7 @@ class State:
                     p.analytics_eligible,
                     p.eligibility_origin,
                     p.product_kind,
+                    p.kind_by_hand,
                 )
                 for p in self.products.values()
             ),
@@ -251,6 +285,7 @@ def read_state(db: Session) -> State:
         m.source_category_key: by_id[m.category_id]
         for m in db.scalars(select(SourceCategoryMapping).where(SourceCategoryMapping.source_system_id == store_sys))
     }
+    by_hand = _kinds_set_by_hand(db)
     products = {
         p.source_code: ProductState(
             p.id,
@@ -262,10 +297,41 @@ def read_state(db: Session) -> State:
             p.analytics_eligible,
             p.eligibility_origin,
             p.product_kind,
+            p.id in by_hand,
         )
         for p in db.scalars(select(Product))
     }
     return State(categories, mappings, products)
+
+
+def _kinds_set_by_hand(db: Session) -> set[int]:
+    """Products whose kind an audited edit changed while keeping the category or removing it. Giving a category
+    may set its default kind on an UNCLASSIFIED product (automatic); any other kind change is a person's."""
+    found: set[int] = set()
+    for entity_id, payload in db.execute(
+        select(AuditEvent.entity_id, AuditEvent.payload).where(
+            AuditEvent.event_type == "commercial.catalog.product_updated",
+            AuditEvent.entity_type == "commercial.product",
+        )
+    ):
+        before, after = (payload or {}).get("before") or {}, (payload or {}).get("after") or {}
+        if before.get("product_kind") == after.get("product_kind"):
+            continue
+        new_category = after.get("canonical_category_id")
+        if new_category is None or new_category == before.get("canonical_category_id"):
+            found.add(int(entity_id))
+    return found
+
+
+def _kind_may_be_manual(state: State, product: ProductState) -> bool:
+    """Conservative (R01): automatic only while UNCLASSIFIED, or the default of its category and never edited by
+    hand. A kind on a product without category, or different from its category's default, may be a person's."""
+    if product.product_kind == "UNCLASSIFIED":
+        return False
+    if product.kind_by_hand or product.category is None:
+        return True
+    category = state.categories.get(product.category)
+    return category is None or category.default_product_kind != product.product_kind
 
 
 # --- the plan -----------------------------------------------------------------------------------------------------
@@ -278,6 +344,20 @@ class Outcome:
     key: str  # category code, rubro or product code
     status: str
     detail: str = ""
+    before: dict[str, Any] | None = None  # products: the state in the database
+    expected: dict[str, Any] | None = None  # products: the state after the whole plan
+
+
+@dataclass(frozen=True)
+class Effect:
+    """A product a new rubro mapping (P1) classifies in this plan."""
+
+    code: str
+    description: str
+    source_category: str
+    category: str
+    before: dict[str, Any]
+    expected: dict[str, Any]
 
 
 @dataclass
@@ -287,6 +367,8 @@ class Plan:
     outcomes: list[Outcome]
     expected: State  # the state after applying the plan
     steps: list[tuple[str, Any]] = field(default_factory=list)  # what apply runs, in order
+    effects: list[Effect] = field(default_factory=list)  # P1's indirect effects
+    blocked: list[str] = field(default_factory=list)  # why this plan cannot be applied as it is
 
     def counts(self) -> dict[str, int]:
         return {s: sum(1 for o in self.outcomes if o.status == s) for s in STATUSES}
@@ -299,8 +381,20 @@ class Plan:
             "file_sha256": self.file_sha256,
             "plan_token": self.plan_token,
             "counts": self.counts(),
+            "p1_effects_count": len(self.effects),
+            "blocked": self.blocked,
             "decisions": [asdict(o) for o in self.outcomes],
+            "p1_effects": [asdict(e) for e in self.effects],
         }
+
+
+def _view(product: ProductState) -> dict[str, Any]:
+    return {
+        "category": product.category,
+        "category_origin": product.category_origin,
+        "analytics_eligible": product.analytics_eligible,
+        "product_kind": product.product_kind,
+    }
 
 
 def plan(db: Session, loaded: LoadedFile) -> Plan:
@@ -315,6 +409,7 @@ def plan(db: Session, loaded: LoadedFile) -> Plan:
     outcomes: list[Outcome] = []
     steps: list[tuple[str, Any]] = []
     blocked: set[str] = set()  # categories in conflict: nothing is classified into them
+    effects: dict[str, tuple[MappingDecision, ProductState]] = {}  # product code → (mapping, state before)
 
     for c in content.categories:
         current = state.categories.get(c.code)
@@ -359,24 +454,76 @@ def plan(db: Session, loaded: LoadedFile) -> Plan:
         else:
             state.mappings[key] = m.category
             classified = _simulate_mapping(state, key, m.category)
+            for product in classified:
+                effects[product.code] = (m, product)
             outcomes.append(
                 Outcome(
                     "source_category_mappings",
                     m.decision,
                     m.source_category,
                     APPLIED,
-                    f"clasifica {classified} producto(s) sin categoría",
+                    f"clasifica {len(classified)} producto(s) sin categoría (ver p1_effects)",
                 )
             )
             steps.append(("mapping", m))
 
     ordered = [p for p in content.products if p.decision != "P3"] + [p for p in content.products if p.decision == "P3"]
     for p in ordered:
-        outcome, step = _plan_product(state, p, blocked)
+        outcome, step = _plan_product(state, p, blocked, p.code in effects)
         outcomes.append(outcome)
         if step is not None:
             steps.append(step)
-    return Plan(loaded.sha256, token, outcomes, state, steps)
+
+    outcomes = [_with_states(o, before, state) for o in outcomes]
+    reasons = _blocking(content, outcomes, effects, before)
+    listed = [
+        Effect(
+            code,
+            before.products[code].description,
+            m.source_category,
+            m.category,
+            _view(product),
+            _view(state.products[code]),
+        )
+        for code, (m, product) in sorted(effects.items())
+    ]
+    return Plan(loaded.sha256, token, outcomes, state, steps, listed, reasons)
+
+
+def _with_states(outcome: Outcome, before: State, after: State) -> Outcome:
+    if outcome.section != "products" or outcome.key not in before.products:
+        return outcome
+    return replace(outcome, before=_view(before.products[outcome.key]), expected=_view(after.products[outcome.key]))
+
+
+def _blocking(
+    content: DecisionsFile,
+    outcomes: list[Outcome],
+    effects: dict[str, tuple[MappingDecision, ProductState]],
+    before: State,
+) -> list[str]:
+    """R02: P1 must not change a product whose own decision failed, unless the file authorizes that exact effect."""
+    accepted = {a.code: (m, a) for m in content.source_category_mappings for a in m.accepts_effects}
+    reasons: list[str] = []
+    for code, (m, a) in sorted(accepted.items()):
+        product = before.products.get(code)
+        effect = effects.get(code)
+        if product is None or product.description != a.description:
+            reasons.append(f"producto {code}: accepts_effects no coincide con el maestro (código o descripción)")
+        elif effect is None or effect[0] is not m:
+            reasons.append(f"producto {code}: accepts_effects en el rubro {m.source_category}, que no lo clasifica")
+    for o in outcomes:
+        if o.section != "products" or o.status not in (MISMATCH, CONFLICT) or o.key not in effects:
+            continue
+        mapping = effects[o.key][0]
+        authorized = accepted.get(o.key)
+        if authorized is None or authorized[0] is not mapping:
+            reasons.append(
+                f"producto {o.key}: P1 (rubro {mapping.source_category}) lo clasifica en {mapping.category} "
+                f"pero su decisión {o.decision} es {o.status}: corregí el archivo o autorizá el efecto en "
+                "accepts_effects"
+            )
+    return reasons
 
 
 def _check_references(content: DecisionsFile, state: State) -> None:
@@ -431,18 +578,25 @@ def _given(state: State, product: ProductState, code: str, origin: str) -> Produ
     )
 
 
-def _simulate_mapping(state: State, key: str, code: str) -> int:
-    count = 0
+def _simulate_mapping(state: State, key: str, code: str) -> list[ProductState]:
+    """What `set_source_category` does: products without category and with this rubro get the category. Returns
+    them as they were before."""
+    classified: list[ProductState] = []
     for product in list(state.products.values()):
         if product.category_origin == "NONE" and product.source_category and source_key(product.source_category) == key:
             state.products[product.code] = _given(state, product, code, "SOURCE_MAPPING")
-            count += 1
-    return count
+            classified.append(product)
+    return classified
 
 
-def _plan_product(state: State, p: ProductDecision, blocked: set[str]) -> tuple[Outcome, tuple[str, Any] | None]:
+def _plan_product(
+    state: State, p: ProductDecision, blocked: set[str], by_p1: bool
+) -> tuple[Outcome, tuple[str, Any] | None]:
+    """`by_p1`: a new rubro mapping of this plan classifies the product; the state read here already includes it."""
+    p1 = " P1 lo clasifica en este plan (ver p1_effects)." if by_p1 else ""
+
     def out(status: str, detail: str = "") -> Outcome:
-        return Outcome("products", p.decision, p.code, status, detail)
+        return Outcome("products", p.decision, p.code, status, detail + p1)
 
     product = state.products.get(p.code)
     if product is None:
@@ -454,14 +608,19 @@ def _plan_product(state: State, p: ProductDecision, blocked: set[str]) -> tuple[
 
     if p.decision == "P3" and product.category_origin != "NONE":
         if product.category == p.category:
-            return out(UNCHANGED, f"ya en {p.category} ({product.category_origin})"), None
+            return out(VIA_P1 if by_p1 else UNCHANGED, f"en {p.category} ({product.category_origin})"), None
         if product.category_origin == "MANUAL":
             return out(CONFLICT, f"clasificado a mano en {product.category}"), None
+        if by_p1:
+            return out(VIA_P1, f"P1 lo deja en {product.category}, no en {p.category}: P3 no aplica"), None
         return out(UNCHANGED, f"clasificado por la fuente en {product.category}: P3 no aplica"), None
 
     target = _given(state, product, p.category, "MANUAL")
+    changes_kind = p.product_kind is not None and p.product_kind != product.product_kind
     if p.product_kind is not None:
         target = replace(target, product_kind=p.product_kind)
+    if changes_kind and product.category == p.category:
+        target = replace(target, kind_by_hand=True)  # set_canonical records it as a kind edit on the same category
     set_not_eligible = False
     if p.decision == "P7" and target.analytics_eligible:
         set_not_eligible = True  # only allowed below, when the manual eligibility is named in replaces_manual
@@ -471,9 +630,10 @@ def _plan_product(state: State, p: ProductDecision, blocked: set[str]) -> tuple[
         p.decision != "P7" or (product.product_kind == p.product_kind and not product.analytics_eligible)
     )
     if done:
-        return out(UNCHANGED, f"ya en {p.category}"), None
+        return out(VIA_P1 if by_p1 else UNCHANGED, f"en {p.category}"), None
 
-    manual = product.category_origin == "MANUAL" or set_not_eligible
+    manual_kind = changes_kind and _kind_may_be_manual(state, product)
+    manual = product.category_origin == "MANUAL" or set_not_eligible or manual_kind
     if not manual and p.replaces_manual is not None:
         return out(CONFLICT, "replaces_manual describe una decisión manual que el producto no tiene"), None
     if manual:
@@ -482,7 +642,12 @@ def _plan_product(state: State, p: ProductDecision, blocked: set[str]) -> tuple[
             category=product.category, product_kind=product.product_kind, analytics_eligible=product.analytics_eligible
         )
         if named is None:
-            reason = "elegibilidad decidida a mano" if set_not_eligible else f"clasificado a mano en {product.category}"
+            if product.category_origin == "MANUAL":
+                reason = f"clasificado a mano en {product.category}"
+            elif set_not_eligible:
+                reason = "elegibilidad decidida a mano"
+            else:
+                reason = f"tipo {product.product_kind} posiblemente fijado a mano"
             return out(CONFLICT, f"{reason}: hace falta replaces_manual con su estado actual"), None
         if named != current:
             return out(CONFLICT, f"replaces_manual no coincide con el estado actual ({current.model_dump()})"), None
@@ -505,6 +670,16 @@ class PlanChangedError(AppError):
             409,
             "masters_plan_changed",
             "El archivo o los datos cambiaron desde el dry-run: corré un dry-run nuevo y revisalo.",
+        )
+
+
+class PlanBlockedError(AppError):
+    def __init__(self, reasons: list[str]) -> None:
+        super().__init__(
+            409,
+            "masters_plan_blocked",
+            "El plan tiene efectos de P1 sin resolver: corregí el archivo o autorizá el efecto (accepts_effects).",
+            {"blocked": len(reasons)},
         )
 
 
@@ -540,6 +715,8 @@ def apply(db: Session, actor: User, loaded: LoadedFile, *, plan_token: str, reas
         current = plan(db, loaded)
         if current.plan_token != plan_token:
             raise PlanChangedError()
+        if current.blocked:
+            raise PlanBlockedError(current.blocked)
         if current.changes() == 0:
             db.rollback()
             return current
@@ -584,6 +761,7 @@ def apply(db: Session, actor: User, loaded: LoadedFile, *, plan_token: str, reas
                 "file_sha256": loaded.sha256,
                 "plan_token": plan_token,
                 "counts": current.counts(),
+                "p1_effects": len(current.effects),
                 "reason": clean_reason[:500],
             },
         )

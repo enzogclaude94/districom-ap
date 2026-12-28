@@ -229,7 +229,7 @@ def _masters_decisions(args: argparse.Namespace) -> int:
             sys.stdout.write(
                 json.dumps({"mode": "refused", "code": exc.code, "message": exc.message}, ensure_ascii=False) + "\n"
             )
-            return 3 if exc.code == "masters_plan_changed" else 1
+            return {"masters_plan_changed": 3, "masters_plan_blocked": 4}.get(exc.code, 1)
     sys.stdout.write(json.dumps(decisions.summary(result, mode=mode), ensure_ascii=False) + "\n")
     return 0
 
