@@ -1,5 +1,6 @@
 # Runbook — Aplicar las decisiones de maestros de Comercial (F2.2-PREP)
 
+> v1.1 · 2026-12-28: protección del tipo posiblemente manual (R01) y efectos indirectos de P1 en el dry-run (R02).
 > v1 · 2026-12-26. Decisiones P1–P14 de Enzo (2026-12-16); herramienta E1-a aprobada el 2026-12-26.
 > Lo ejecuta un **admin de Comercial** en producción, **solo con autorización expresa de Enzo** para esa ejecución. Este documento no autoriza nada por sí mismo.
 
@@ -20,6 +21,7 @@ Además, `commercial seed-config` aplica **P14**: corrige la nota de `COMP. INTE
 - No crea productos, clientes ni empleados. Un código que no existe se informa como `missing`.
 - No aplica **P8, P9 ni P10** (vendedores, AXUM 01/02/40, genéricos): se confirman a mano en *Maestros › Mapeos* y *Maestros › Clientes* (§6).
 - No pisa una decisión manual existente, salvo que el archivo nombre para ese producto el estado manual exacto que tiene (`replaces_manual`).
+- No pisa un `product_kind` que pueda haber fijado una persona. Como el tipo no tiene columna de origen, la regla es conservadora: un tipo es automático solo si es `UNCLASSIFIED`, o si es el default de la categoría actual del producto y ninguna edición auditada lo cambió a mano (sin darle una categoría nueva). Cualquier otro tipo, por ejemplo uno en un producto sin categoría o distinto del default, solo lo cambia P7 con `replaces_manual` igual al estado actual.
 - No carga ventas ni historia. **Los exports históricos (las muestras de octubre y el CSV de clasificación) se usan solo para validar y entender formatos; nunca como historia productiva inicial automática.** Qué ventas se cargan en producción lo decide Enzo.
 
 ## 2. El archivo de decisiones
@@ -35,7 +37,8 @@ Además, `commercial seed-config` aplica **P14**: corrige la nota de `COMP. INTE
     {"decision": "P7", "code": "NO_ANALITICO", "name": "No analítico", "default_analytics_eligible": false}
   ],
   "source_category_mappings": [
-    {"decision": "P1", "source_category": "<rubro tal como viene>", "category": "<código de categoría>"}
+    {"decision": "P1", "source_category": "<rubro tal como viene>", "category": "<código de categoría>",
+     "accepts_effects": [{"code": "<código>", "description": "<descripción actual en el maestro>"}]}
   ],
   "products": [
     {"decision": "P4", "code": "<código exacto>", "description": "<descripción esperada>", "category": "<código>"},
@@ -48,17 +51,27 @@ Además, `commercial seed-config` aplica **P14**: corrige la nota de `COMP. INTE
 
 - Validaciones del archivo: formato y versión; códigos de producto, rubros (normalizados) y categorías sin repetir; decisión permitida por sección (`P7` en categorías, `P1` en mappings, `P3`–`P7` en productos); `product_kind` obligatorio en P7 y prohibido en las demás; kinds permitidos; P3 nunca lleva `replaces_manual`.
 - Validaciones contra los datos: la categoría existe (o la crea el mismo archivo); P7 va a una categoría no analítica y las demás a una analítica; ningún rubro se mapea a una categoría no analítica.
-- La descripción se compara con la del maestro (espacios normalizados). Si difiere, el producto queda `mismatch` y no se toca.
+- La descripción se compara con la del maestro (espacios normalizados). Si difiere, la decisión del producto queda `mismatch` y no se aplica.
+- `accepts_effects` es opcional y solo hace falta en el caso de §3.1: autoriza que ese mapping clasifique ese producto, nombrado por código y por su descripción **actual en el maestro**.
 
 ## 3. Resultado por decisión
 
 | Estado | Significado |
 |---|---|
 | `applied` | Se aplicará (dry-run) o se aplicó. |
-| `unchanged` | Ya estaba así. También P3 sobre un producto que ya tiene categoría por su rubro. |
+| `via_p1` | La decisión no hace nada por sí misma, pero un mapping P1 de este mismo plan **sí cambia el producto** (por ejemplo, P5 sobre una isotónica con rubro GASEOSAS, o P3 sobre un producto que su rubro clasifica). Nunca se informa como `unchanged`. |
+| `unchanged` | Ya estaba así, sin cambios en este plan. |
 | `missing` | El código no existe en el catálogo. No se crea. |
 | `mismatch` | Existe, pero la descripción no coincide con la esperada. |
-| `conflict` | Choca con una decisión existente: mapping a otra categoría, decisión manual distinta sin `replaces_manual` que la nombre, `replaces_manual` que no coincide con el estado actual, P3 sobre un manual distinto, categoría existente con otra configuración. |
+| `conflict` | Choca con una decisión existente: mapping a otra categoría, decisión manual distinta sin `replaces_manual` que la nombre, tipo posiblemente manual que P7 cambiaría, `replaces_manual` que no coincide con el estado actual, P3 sobre un manual distinto, categoría existente con otra configuración. |
+
+Cada decisión de producto trae `before` (estado en la base) y `expected` (estado al terminar todo el plan): categoría, origen, elegibilidad y tipo.
+
+### 3.1 Efectos indirectos de P1 y bloqueos
+- `p1_effects` lista **cada producto** que un mapping nuevo va a clasificar, tenga o no decisión propia, con su rubro, la categoría, el estado anterior y el esperado. `p1_effects_count` da el total.
+- Si P1 cambia un producto cuya decisión propia es `mismatch` o `conflict`, el plan queda **bloqueado**: `blocked` explica cada caso y la aplicación se niega con `masters_plan_blocked` (código de salida 4), sin escribir nada.
+- Se resuelve de dos maneras: corrigiendo el archivo (la descripción o la decisión), o autorizando ese efecto en `accepts_effects` del mapping, con el código y la descripción actual del maestro. Una autorización que no coincide con el maestro, o que nombra un producto que ese mapping no clasifica, también bloquea.
+- El mapping no se modifica para excluir productos: clasifica todos los productos sin categoría con ese rubro, como siempre (`set_source_category`).
 
 El reporte sale por la salida estándar en JSON (`mode`, `file_sha256`, `plan_token`, `counts`, `decisions`). Los logs solo registran códigos de error, nunca códigos ni descripciones de productos.
 
@@ -76,7 +89,7 @@ uv run python -m app.cli commercial apply-masters-decisions --file decisiones.js
 ```
 - No escribe nada ni registra eventos.
 - Si sale `"mode": "invalid"`, corregir el archivo y repetir.
-- **Revisar `plan.json` con Enzo:** todo `missing`, `mismatch` y `conflict` tiene que tener una explicación. Los `missing` esperables son códigos que todavía no están en el maestro (por ejemplo 901018 hasta que entre). Un `conflict` sobre una decisión manual solo se resuelve agregando `replaces_manual` con autorización específica para ese producto.
+- **Revisar `plan.json` con Enzo:** `blocked` tiene que estar vacío; `p1_effects` muestra qué productos cambia cada rubro; todo `missing`, `mismatch` y `conflict` tiene que tener una explicación. Los `missing` esperables son códigos que todavía no están en el maestro (por ejemplo 901018 hasta que entre). Un `conflict` sobre una decisión manual solo se resuelve agregando `replaces_manual` con autorización específica para ese producto.
 - Enzo autoriza el plan **por su `plan_token`**.
 
 ### 4.3 Aplicación
@@ -90,7 +103,7 @@ uv run python -m app.cli commercial apply-masters-decisions --file decisiones.js
 - Auditoría: cada paso registra el evento del servicio que lo hizo (`commercial.config.category_created`, `commercial.config.source_category_mapped`, `commercial.catalog.product_updated`), con el admin y el motivo (`P#: <motivo>`), y la corrida registra `commercial.masters.decisions_applied` con la huella del archivo, el token y los conteos.
 
 ### 4.4 Controles posteriores
-1. Repetir el dry-run con el mismo archivo: **todas las decisiones `unchanged`** (los `missing`/`mismatch`/`conflict` que se aceptaron siguen igual). Una segunda aplicación con su token informa `no-changes` y no registra eventos.
+1. Repetir el dry-run con el mismo archivo: **todas las decisiones `unchanged` y `p1_effects` vacío** (los `missing`/`mismatch`/`conflict` que se aceptaron siguen igual). Una segunda aplicación con su token informa `no-changes` y no registra eventos.
 2. *Calidad:* `commercial.product.without_category` en 0 o con causa conocida; `commercial.product.source_category_conflict` en 0; `product.unknown` solo con códigos explicados.
 3. *Maestros › Productos:* los no analíticos con categoría `NO_ANALITICO`, no elegibles y con su kind.
 4. *Maestros › Comprobantes:* `COMP. INTERNO X` con la nota corregida, `INVOICE` +1 en el universo.
@@ -102,6 +115,7 @@ uv run python -m app.cli commercial apply-masters-decisions --file decisiones.js
 |---|---|
 | `invalid` | Nada se leyó de la base. Corregir el archivo y repetir el dry-run. |
 | `masters_plan_changed` (salida 3) | Nada se escribió. Repetir el dry-run, revisar las diferencias y pedir autorización del nuevo token. |
+| `masters_plan_blocked` (salida 4) | Nada se escribió. Resolver cada caso de `blocked` (§3.1), repetir el dry-run y pedir autorización del nuevo token. |
 | `masters_plan_not_verified`, error de base o corte durante la aplicación | La transacción se revierte entera: no hay estado parcial. Verificar con un dry-run (debe dar el mismo plan que antes) y volver a aplicar con el token nuevo. |
 | Un resultado aplicado es incorrecto | No se edita la base a mano. Se corrige producto por producto en *Maestros › Productos* (con motivo y auditoría) o con un archivo de decisiones nuevo que nombre el estado actual en `replaces_manual`. El respaldo se restaura solo con autorización de Enzo y si no hubo otras escrituras desde entonces. |
 

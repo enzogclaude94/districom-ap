@@ -12,6 +12,8 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). C
   - Una decisión manual existente solo se reemplaza si el archivo nombra su estado exacto (`replaces_manual`). P3 actúa solo sobre productos sin categoría, al final. P7 verifica que el producto quede no elegible y con su kind.
   - **Atómica:** una transacción con las tablas bloqueadas, a través de los servicios auditados (`create_category`, `set_source_category`, `set_canonical`) con el admin y el motivo; relee el resultado y lo compara con el plan antes de confirmar (`masters_plan_not_verified` revierte todo). Evento `commercial.masters.decisions_applied`. Una segunda corrida sobre el mismo estado no cambia ni registra nada.
   - No aplica P8, P9 ni P10.
+  - **R01 (revisión del PR):** P7 no cambia un `product_kind` que pueda haber fijado una persona sin `replaces_manual`. Es automático solo si es `UNCLASSIFIED` o el default de la categoría actual, sin una edición auditada que lo haya cambiado a mano.
+  - **R02 (revisión del PR):** el dry-run lista en `p1_effects` cada producto que clasifica un mapping nuevo, con el estado anterior y el esperado, y cada decisión de producto trae `before` y `expected`. Una decisión que cumple P1 se informa `via_p1`, nunca `unchanged`. Si P1 cambia un producto cuya decisión es `mismatch` o `conflict`, el plan queda bloqueado (`masters_plan_blocked`) hasta corregir el archivo o autorizar ese efecto con `accepts_effects` (código y descripción actual).
 - **Runbook** `docs/RUNBOOK_MAESTROS_COMERCIAL.md`: respaldo, dry-run, autorización del plan, orden, controles, recuperación y decisiones pendientes.
 
 ### Changed — F2.2-PREP (Etapa A)
