@@ -1,5 +1,6 @@
 # Runbook — Aplicar las decisiones de maestros de Comercial (F2.2-PREP)
 
+> v1.2 · 2026-12-29: cambios simultáneos de categoría y tipo (R01.1) y repetición de un archivo con `accepts_effects` (R02.1).
 > v1.1 · 2026-12-28: protección del tipo posiblemente manual (R01) y efectos indirectos de P1 en el dry-run (R02).
 > v1 · 2026-12-26. Decisiones P1–P14 de Enzo (2026-12-16); herramienta E1-a aprobada el 2026-12-26.
 > Lo ejecuta un **admin de Comercial** en producción, **solo con autorización expresa de Enzo** para esa ejecución. Este documento no autoriza nada por sí mismo.
@@ -21,7 +22,7 @@ Además, `commercial seed-config` aplica **P14**: corrige la nota de `COMP. INTE
 - No crea productos, clientes ni empleados. Un código que no existe se informa como `missing`.
 - No aplica **P8, P9 ni P10** (vendedores, AXUM 01/02/40, genéricos): se confirman a mano en *Maestros › Mapeos* y *Maestros › Clientes* (§6).
 - No pisa una decisión manual existente, salvo que el archivo nombre para ese producto el estado manual exacto que tiene (`replaces_manual`).
-- No pisa un `product_kind` que pueda haber fijado una persona. Como el tipo no tiene columna de origen, la regla es conservadora: un tipo es automático solo si es `UNCLASSIFIED`, o si es el default de la categoría actual del producto y ninguna edición auditada lo cambió a mano (sin darle una categoría nueva). Cualquier otro tipo, por ejemplo uno en un producto sin categoría o distinto del default, solo lo cambia P7 con `replaces_manual` igual al estado actual.
+- No pisa un `product_kind` que pueda haber fijado una persona. Como el tipo no tiene columna de origen, la regla es conservadora: un tipo es automático solo si es `UNCLASSIFIED`, o si es el default de la categoría actual del producto y ninguna edición auditada pudo haberlo fijado a mano. Desde R01.1, cada edición de producto registra `product_kind_given` en su auditoría: un cambio de tipo es automático solo si la edición no traía tipo (lo puso el default de la categoría). Una edición que cambia categoría y tipo a la vez cuenta como manual, aunque el tipo coincida con un default, y sigue protegida si después se quita la categoría y P1 lo vuelve a clasificar. Un evento anterior a R01.1, sin ese dato, no prueba nada y también protege el tipo. Cualquier otro tipo, por ejemplo uno en un producto sin categoría o distinto del default, solo lo cambia P7 con `replaces_manual` igual al estado actual.
 - No carga ventas ni historia. **Los exports históricos (las muestras de octubre y el CSV de clasificación) se usan solo para validar y entender formatos; nunca como historia productiva inicial automática.** Qué ventas se cargan en producción lo decide Enzo.
 
 ## 2. El archivo de decisiones
@@ -71,6 +72,7 @@ Cada decisión de producto trae `before` (estado en la base) y `expected` (estad
 - `p1_effects` lista **cada producto** que un mapping nuevo va a clasificar, tenga o no decisión propia, con su rubro, la categoría, el estado anterior y el esperado. `p1_effects_count` da el total.
 - Si P1 cambia un producto cuya decisión propia es `mismatch` o `conflict`, el plan queda **bloqueado**: `blocked` explica cada caso y la aplicación se niega con `masters_plan_blocked` (código de salida 4), sin escribir nada.
 - Se resuelve de dos maneras: corrigiendo el archivo (la descripción o la decisión), o autorizando ese efecto en `accepts_effects` del mapping, con el código y la descripción actual del maestro. Una autorización que no coincide con el maestro, o que nombra un producto que ese mapping no clasifica, también bloquea.
+- **Repetir el mismo archivo** después de aplicarlo no se bloquea: el mapping ya existe y no hay efecto nuevo, y la autorización se verifica contra los datos (el mapping de ese rubro existe con esa categoría y el producto la tiene por su rubro, `SOURCE_MAPPING`). Termina en `no-changes`. Si el producto cambió después (por ejemplo, alguien lo clasificó a mano), la autorización queda obsoleta y el plan se bloquea hasta corregir el archivo.
 - El mapping no se modifica para excluir productos: clasifica todos los productos sin categoría con ese rubro, como siempre (`set_source_category`).
 
 El reporte sale por la salida estándar en JSON (`mode`, `file_sha256`, `plan_token`, `counts`, `decisions`). Los logs solo registran códigos de error, nunca códigos ni descripciones de productos.
