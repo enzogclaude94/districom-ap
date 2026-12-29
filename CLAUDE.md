@@ -54,7 +54,8 @@ uv run python -m app.cli grant-module-role --email ... --module settlements --ro
 uv run python -m app.cli grant-module-role --email ... --module settlements.employee_finance --role admin   # área protegida (ADR 010)
 uv run python -m app.cli reset-password --email ...   # contraseña temporal, se muestra una vez (ADR 015)
 uv run python -m app.cli imports analyze --file ... --email ... [--type ...] [--snapshot-date AAAA-MM-DD] [--scope FULL|FILTERED --scope-note ...]   # también confirm --job [--decision replace|additional --reason ...] (admin), reprocess --job, recover (docs/IMPORTS.md §2, §5.3)
-uv run python -m app.cli commercial seed-config   # configuración comercial confirmada; solo agrega lo que falta (DATA_MODEL §4.2)
+uv run python -m app.cli commercial seed-config   # configuración comercial confirmada; solo agrega lo que falta (DATA_MODEL §4.2) y corrige la nota vieja de P14
+uv run python -m app.cli commercial apply-masters-decisions --file ... --email ... --dry-run   # luego --plan-token ... --reason ... (admin; docs/RUNBOOK_MAESTROS_COMERCIAL.md)
 # Frontend
 cd frontend
 pnpm install

@@ -76,8 +76,17 @@ DOCUMENT_TYPES = (
 # Why each classified type is what it is, kept in its `notes` (the seed never changes an existing row: a database where
 # a type already exists is reclassified by an admin in Maestros > Comprobantes, with a reason and an audit event).
 DOCUMENT_TYPE_NOTES = {
+    # P14 (Enzo, 2026-12-16): the class does not change (INVOICE, +1, in the universe); the description does.
+    "COMP. INTERNO X": (
+        "Confirmado por Enzo (F2.0 D1, 2026-12-12; nota corregida P14, 2026-12-16): comprobante X de venta, "
+        "emitido a Consumidor Final o a clientes identificados"
+    ),
+}
+# The exact note earlier seeds wrote; seed-config replaces it once, audited, and never a note someone else wrote.
+SUPERSEDED_DOCUMENT_TYPE_NOTES = {
     "COMP. INTERNO X": "Confirmado por Enzo (F2.0, 2026-12-12): ticket de mostrador a Consumidor Final",
 }
+P14_REASON = "P14 (Enzo, 2026-12-16): nota corregida; la clasificación del comprobante no cambia"
 
 # (code, name, default_product_kind, default_analytics_eligible, sort_order). A product of an eligible category can
 # still be marked not eligible by hand (logistic or non-commercial articles) without excluding its whole rubro.
@@ -126,6 +135,7 @@ class SeedResult:
     reason_categories: int = 0
     reason_mappings: int = 0
     settings: int = 0
+    document_type_notes: int = 0  # corrected, not inserted (P14)
 
     def total(self) -> int:
         return (
@@ -136,6 +146,7 @@ class SeedResult:
             + self.reason_categories
             + self.reason_mappings
             + self.settings
+            + self.document_type_notes
         )
 
 
@@ -185,6 +196,23 @@ def seed_config(db: Session) -> SeedResult:
                 )
             )
             result.document_types += 1
+    for name, old in SUPERSEDED_DOCUMENT_TYPE_NOTES.items():
+        typed = db.scalars(
+            select(DocumentType).where(DocumentType.source_name_key == source_key(name)).with_for_update()
+        ).first()
+        if typed is not None and typed.notes == old:
+            typed.notes = DOCUMENT_TYPE_NOTES[name]
+            record_change(
+                db,
+                "commercial.config.document_type_note_corrected",
+                action="update",
+                user_id=None,
+                entity_type="commercial.document_type",
+                entity_id=typed.id,
+                before={"notes": old},
+                after={"notes": typed.notes, "reason": P14_REASON},
+            )
+            result.document_type_notes += 1
     for code, name, kind, eligible, order in PRODUCT_CATEGORIES:
         if db.scalar(select(ProductCategory.id).where(ProductCategory.code == code)) is None:
             db.add(

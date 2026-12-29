@@ -5,6 +5,7 @@
 > v0.6 · 2026-12-09: Fase 1 de Comercial **DONE** (F1.8 aprobada y mergeada, PR #99; los 16 puntos de su Definition of Done en PASS). Fase 2 sin autorizar.
 > v0.7 · 2026-12-12: Fase 2 **IN_PROGRESS**. F2.0 (contrato del Dashboard) DONE y aprobada con las decisiones D1–D16; F2.1 (núcleo analítico y métricas de dinero) IN_PROGRESS. Alcance de Fase 2 corregido contra las fuentes reales.
 > v0.8 · 2026-12-14: F2.1 **DONE** (PR #102 aprobado y mergeado, CI 13/13). F2.2 sin autorizar: antes se preparan productos, categorías y vendedores reales.
+> v0.9 · 2026-12-26: **F2.2-PREP** (preparación de maestros reales): P2 DONE (PR #104); herramienta de decisiones (P1, P3–P7) y P14 en PR, sin ejecutar en producción. F2.2 sin autorizar.
 > Estados: `PLANNED`, `PREPARATION` (análisis previo, sin implementación), `IN_PROGRESS`, `BLOCKED`, `DONE`.
 > Una fase es `DONE` solo si cumple la Definition of Done de fase (`CLAUDE.md §7`) y todos sus criterios críticos están en PASS.
 
@@ -121,6 +122,7 @@ Cada subfase es un PR propio que espera la aprobación de Enzo antes de la sigui
 |---|---|---|
 | F2.0 | Auditoría de `METRICS.md` contra el modelo real, contrato del Dashboard y decisiones D1–D17 | DONE (2026-12-12) |
 | F2.1 | `METRICS.md` v0.2; `COMP. INTERNO X` como ticket de mostrador en la siembra (D1); núcleo analítico (períodos, comparación, `data_through`, cobertura por fuente, registro de métricas, aplicabilidad de filtros, confiabilidad); `money.*` y `quality.*` de comprobantes; API de solo lectura (métricas, bloque de dinero, series, drill‑down de comprobantes); regla estricta de comparación («sin historia» / «comparación incompleta»); sin migración ni UI | DONE (2026-12-14, PR #102) |
+| F2.2-PREP | Preparación de maestros reales (decisiones P1–P14 de Enzo, 2026-12-16). **Ejecutado:** P2, el producto adopta el rubro de sus ventas (DONE, 2026-12-21, PR #104). **Implementado, sin ejecutar:** `commercial apply-masters-decisions` para P1 y P3–P7 (archivo de decisiones no versionado, dry-run con token, aplicación atómica y auditada) y P14 en la siembra; runbook en `docs/RUNBOOK_MAESTROS_COMERCIAL.md`. **Aprobado, sin ejecutar:** P8, P9 y P10 (manuales en Maestros); P11 (reexportar artículos, acción de Enzo). Decididos sin acción: P12, P13 (ya en código), D9 | IN_PROGRESS: Etapa A en PR; ejecución en producción sin autorizar |
 | F2.2 | Volumen y productos desde `sale_lines` (requiere productos reales clasificados, D8) | PLANNED: sin autorizar hasta preparar productos, categorías y vendedores reales |
 | F2.3 | Clientes, `money.avg_per_buyer` y no compras (requiere D17: códigos de Consumidor Final) | PLANNED |
 | F2.4 | Pantalla `/comercial/dashboard` (`/comercial` redirige, D15), drill‑downs, demo ampliada (D16), E2E | PLANNED |

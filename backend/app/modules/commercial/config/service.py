@@ -511,7 +511,9 @@ def create_category(
     default_analytics_eligible: bool,
     parent_id: int | None,
     sort_order: int,
+    commit: bool = True,
 ) -> ProductCategory:
+    """`commit=False` leaves the transaction to the caller (a batch that must apply all or nothing)."""
     clean_code = source_key(code).replace(" ", "_")
     if not clean_code or not (clean_name := _clean(name)):
         raise AppError(422, "invalid_category", "La categoría necesita código y nombre.")
@@ -532,6 +534,9 @@ def create_category(
     db.add(row)
     db.flush()
     _audit(db, actor, "category", "created", row.id, None, _category_state(row))
+    if not commit:
+        db.flush()
+        return row
     db.commit()
     db.refresh(row)
     return row

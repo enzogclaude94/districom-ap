@@ -4,6 +4,25 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). C
 
 ## [Unreleased]
 
+### Added — F2.2-PREP (Etapa A): herramienta para aplicar las decisiones de maestros
+- **`commercial apply-masters-decisions`** aplica P1 (mappings rubro → categoría), P3–P6 (categoría por producto) y P7 (`NO_ANALITICO` y el kind de cada no analítico) desde un archivo de decisiones JSON versionado (`districom.commercial.masters-decisions` v1) que **no se commitea**.
+  - Validación estricta antes de leer datos: estructura, claves extra, tipos, duplicados, decisiones y kinds permitidos. Después, contra los datos: categorías existentes y analíticas o no según la decisión.
+  - **Dry-run obligatorio**, sin escrituras ni eventos. Devuelve un `plan_token` que ata el plan a los bytes del archivo y al estado de categorías, mappings y productos; la aplicación exige ese token y se niega (`masters_plan_changed`) si algo cambió.
+  - Productos por código exacto y descripción esperada; nunca crea productos, clientes ni empleados. Resultado por decisión: `applied`, `unchanged`, `missing`, `mismatch`, `conflict`.
+  - Una decisión manual existente solo se reemplaza si el archivo nombra su estado exacto (`replaces_manual`). P3 actúa solo sobre productos sin categoría, al final. P7 verifica que el producto quede no elegible y con su kind.
+  - **Atómica:** una transacción con las tablas bloqueadas, a través de los servicios auditados (`create_category`, `set_source_category`, `set_canonical`) con el admin y el motivo; relee el resultado y lo compara con el plan antes de confirmar (`masters_plan_not_verified` revierte todo). Evento `commercial.masters.decisions_applied`. Una segunda corrida sobre el mismo estado no cambia ni registra nada.
+  - No aplica P8, P9 ni P10.
+  - **R01 (revisión del PR):** P7 no cambia un `product_kind` que pueda haber fijado una persona sin `replaces_manual`. Es automático solo si es `UNCLASSIFIED` o el default de la categoría actual, sin una edición auditada que lo haya cambiado a mano.
+  - **R01.1:** `set_canonical` registra `product_kind_given` en su auditoría. Un cambio de tipo solo es automático si la edición no traía tipo; uno junto con un cambio de categoría, o de un evento anterior sin ese dato, queda protegido.
+  - **R02.1:** repetir un archivo con `accepts_effects` ya aplicado termina en `no-changes`; una autorización obsoleta o que nunca correspondió bloquea.
+  - **R02 (revisión del PR):** el dry-run lista en `p1_effects` cada producto que clasifica un mapping nuevo, con el estado anterior y el esperado, y cada decisión de producto trae `before` y `expected`. Una decisión que cumple P1 se informa `via_p1`, nunca `unchanged`. Si P1 cambia un producto cuya decisión es `mismatch` o `conflict`, el plan queda bloqueado (`masters_plan_blocked`) hasta corregir el archivo o autorizar ese efecto con `accepts_effects` (código y descripción actual).
+- **Runbook** `docs/RUNBOOK_MAESTROS_COMERCIAL.md`: respaldo, dry-run, autorización del plan, orden, controles, recuperación y decisiones pendientes.
+
+### Changed — F2.2-PREP (Etapa A)
+- **P14:** la nota de `COMP. INTERNO X` dice «comprobante X de venta, emitido a Consumidor Final o a clientes identificados». `commercial seed-config` la siembra así y, en una base existente, corrige solo el texto viejo exacto, con el evento `commercial.config.document_type_note_corrected`; no toca clase, signo ni universo, ni una nota escrita por un admin. La salida del comando agrega `"corrected": {"document_type_notes": n}`.
+- `create_category`, `set_source_category` y `set_canonical` aceptan `commit=False` para componerse en una transacción; el comportamiento por defecto no cambia.
+- `METRICS.md` v0.2.1: §1.2 (P14) y §1.6 (D17 decidido: 5 genéricos aprobados sin ejecutar; 820 pendiente). Sin cambios de cálculo.
+
 ### Added — F2.2-PREP (P2): el producto adopta el rubro de sus ventas
 - **Rubro desde las ventas.** El maestro de artículos de STORE SYS no trae rubro, y las ventas sí. Al confirmar ventas, un producto resuelto sin `source_category` toma el rubro de sus líneas, si el archivo trae uno solo.
   - Se guarda tal como viene; la normalización solo sirve para el mapping.
