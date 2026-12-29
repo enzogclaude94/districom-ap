@@ -373,7 +373,13 @@ def set_canonical(
             entity_type="commercial.product",
             entity_id=product.id,
             before=before,
-            after={**after, "reason": clean_reason[:500]},
+            # Whether a person chose the kind: the kind has no origin column, and a category may also set its
+            # default on an UNCLASSIFIED product (F2.2-PREP R01.1, read by apply-masters-decisions).
+            after={
+                **after,
+                "reason": clean_reason[:500],
+                "product_kind_given": changes.get("product_kind") is not None,
+            },
         )
         if product.canonical_category_id is not None:
             resolve_open(db, WITHOUT_CATEGORY, f"product:{product.id}", user_id=actor.id, note="Categoría asignada")

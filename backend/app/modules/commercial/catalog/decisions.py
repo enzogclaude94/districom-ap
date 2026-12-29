@@ -242,7 +242,7 @@ class ProductState:
     analytics_eligible: bool
     eligibility_origin: str
     product_kind: str
-    kind_by_hand: bool = False  # an audited edit changed the kind without giving a new category (R01)
+    kind_by_hand: bool = False  # an audited edit may have changed the kind by hand (R01, R01.1)
 
 
 @dataclass
@@ -305,8 +305,10 @@ def read_state(db: Session) -> State:
 
 
 def _kinds_set_by_hand(db: Session) -> set[int]:
-    """Products whose kind an audited edit changed while keeping the category or removing it. Giving a category
-    may set its default kind on an UNCLASSIFIED product (automatic); any other kind change is a person's."""
+    """Products whose kind an audited edit may have changed by hand (R01.1). A kind change counts as automatic only
+    when the event proves it: `set_canonical` records `product_kind_given = false`, so the only thing that changed
+    the kind is a category's default on an UNCLASSIFIED product. An event without that field (before R01.1) proves
+    nothing, even when the kind changed together with the category: it is protected."""
     found: set[int] = set()
     for entity_id, payload in db.execute(
         select(AuditEvent.entity_id, AuditEvent.payload).where(
@@ -317,8 +319,7 @@ def _kinds_set_by_hand(db: Session) -> set[int]:
         before, after = (payload or {}).get("before") or {}, (payload or {}).get("after") or {}
         if before.get("product_kind") == after.get("product_kind"):
             continue
-        new_category = after.get("canonical_category_id")
-        if new_category is None or new_category == before.get("canonical_category_id"):
+        if after.get("product_kind_given") is not False:
             found.add(int(entity_id))
     return found
 
@@ -510,8 +511,13 @@ def _blocking(
         effect = effects.get(code)
         if product is None or product.description != a.description:
             reasons.append(f"producto {code}: accepts_effects no coincide con el maestro (código o descripción)")
-        elif effect is None or effect[0] is not m:
-            reasons.append(f"producto {code}: accepts_effects en el rubro {m.source_category}, que no lo clasifica")
+        elif effect is not None and effect[0] is m:
+            continue  # authorizes an effect of this plan
+        elif not _effect_already_applied(m, product, before):
+            reasons.append(
+                f"producto {code}: accepts_effects en el rubro {m.source_category} no corresponde: el mapping no lo "
+                "clasifica en este plan ni lo clasificó antes (autorización incorrecta u obsoleta)"
+            )
     for o in outcomes:
         if o.section != "products" or o.status not in (MISMATCH, CONFLICT) or o.key not in effects:
             continue
@@ -524,6 +530,19 @@ def _blocking(
                 "accepts_effects"
             )
     return reasons
+
+
+def _effect_already_applied(m: MappingDecision, product: ProductState, before: State) -> bool:
+    """R02.1: the same file again, after it was applied. The authorization still holds, and changes nothing, when
+    that mapping already exists and the product is exactly what it gave: its category, by its rubro."""
+    key = source_key(m.source_category)
+    return (
+        before.mappings.get(key) == m.category
+        and product.category == m.category
+        and product.category_origin == "SOURCE_MAPPING"
+        and product.source_category is not None
+        and source_key(product.source_category) == key
+    )
 
 
 def _check_references(content: DecisionsFile, state: State) -> None:
@@ -619,8 +638,8 @@ def _plan_product(
     changes_kind = p.product_kind is not None and p.product_kind != product.product_kind
     if p.product_kind is not None:
         target = replace(target, product_kind=p.product_kind)
-    if changes_kind and product.category == p.category:
-        target = replace(target, kind_by_hand=True)  # set_canonical records it as a kind edit on the same category
+    if changes_kind:
+        target = replace(target, kind_by_hand=True)  # P7 gives the kind: set_canonical records product_kind_given
     set_not_eligible = False
     if p.decision == "P7" and target.analytics_eligible:
         set_not_eligible = True  # only allowed below, when the manual eligibility is named in replaces_manual

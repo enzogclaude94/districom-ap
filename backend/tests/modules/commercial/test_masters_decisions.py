@@ -506,6 +506,59 @@ def test_p7_still_sets_an_automatic_kind(db: Session, admin: User) -> None:
     assert run(db, admin, raw).changes() == 0
 
 
+def _category_id(db: Session, code: str) -> int:
+    return next(c.id for c in config.list_categories(db) if c.code == code)
+
+
+@pytest.mark.parametrize("hand_kind", ["MERCH", "PRODUCT"])  # PRODUCT: the very default of the later category
+def test_a_kind_chosen_with_a_category_survives_its_removal_and_a_p1_classification(
+    db: Session, admin: User, hand_kind: str
+) -> None:
+    """R01.1: an edit that sets a category and a kind at once; then the category is removed; then P1 classifies the
+    product by its rubro. The kind a person chose stays protected, even when it equals the new category's default."""
+    catalog.set_canonical(
+        db, admin, _id(db, "10"), {"category_id": _category_id(db, "VINOS"), "product_kind": hand_kind}, reason="A mano"
+    )
+    catalog.set_canonical(db, admin, _id(db, "10"), {"category_id": None}, reason="Sin categoría")
+    run(db, admin, decisions_file([], categories=[]))  # P1: GASEOSAS
+    assert state(db, "10") == ("GASEOSAS", "SOURCE_MAPPING", True, "CATEGORY_DEFAULT", hand_kind)
+    p7 = product("10", "NO_ANALITICO", "P7", product_kind="COMBO")
+    result = run(db, admin, decisions_file([p7], mappings=[]))
+    assert statuses(result)["10"] == "conflict"
+    assert state(db, "10")[4] == hand_kind
+    named = {"category": "GASEOSAS", "product_kind": hand_kind, "analytics_eligible": True}
+    assert statuses(run(db, admin, decisions_file([{**p7, "replaces_manual": named}], mappings=[])))["10"] == "applied"
+    assert state(db, "10") == ("NO_ANALITICO", "MANUAL", False, "CATEGORY_DEFAULT", "COMBO")
+    assert run(db, admin, decisions_file([p7], mappings=[])).changes() == 0  # and P7's own kind is protected now
+
+
+def test_a_kind_a_category_gave_by_default_stays_automatic(db: Session, admin: User) -> None:
+    """The same path, but the kind came from the category's default (no kind in the edit): provably automatic."""
+    catalog.set_canonical(db, admin, _id(db, "10"), {"category_id": _category_id(db, "VINOS")}, reason="A mano")
+    catalog.set_canonical(db, admin, _id(db, "10"), {"category_id": None}, reason="Sin categoría")
+    run(db, admin, decisions_file([], categories=[]))
+    assert state(db, "10")[:2] == ("GASEOSAS", "SOURCE_MAPPING")
+    assert state(db, "10")[4] == "PRODUCT"
+    p7 = product("10", "NO_ANALITICO", "P7", product_kind="COMBO")
+    assert statuses(run(db, admin, decisions_file([p7], mappings=[])))["10"] == "applied"
+
+
+def test_an_audited_kind_change_that_does_not_prove_it_was_automatic_is_protected(db: Session, admin: User) -> None:
+    """An event written before R01.1 has no `product_kind_given`: a kind changed with a category is not provably the
+    category's default, so it is protected."""
+    catalog.set_canonical(db, admin, _id(db, "10"), {"category_id": _category_id(db, "VINOS")}, reason="A mano")
+    event = db.scalars(select(AuditEvent).where(AuditEvent.event_type == "commercial.catalog.product_updated")).one()
+    event.payload = {
+        **event.payload,
+        "after": {k: v for k, v in event.payload["after"].items() if k != "product_kind_given"},
+    }
+    db.commit()
+    catalog.set_canonical(db, admin, _id(db, "10"), {"category_id": None}, reason="Sin categoría")
+    run(db, admin, decisions_file([], categories=[]))
+    p7 = product("10", "NO_ANALITICO", "P7", product_kind="COMBO")
+    assert statuses(run(db, admin, decisions_file([p7], mappings=[])))["10"] == "conflict"
+
+
 # --- R02: P1's indirect effects -----------------------------------------------------------------------------------
 
 
@@ -577,6 +630,49 @@ def test_an_explicit_and_exact_authorization_lets_p1_change_that_product(db: Ses
     assert result.blocked == []
     assert statuses(result) == {"GASEOSAS": "applied", "11": "mismatch"}
     assert state(db, "11")[:2] == ("GASEOSAS", "SOURCE_MAPPING")  # P1's effect, authorized; its own P4 not applied
+
+
+def _authorized_file() -> bytes:
+    mapping = {
+        "decision": "P1",
+        "source_category": "GASEOSAS",
+        "category": "GASEOSAS",
+        "accepts_effects": [{"code": "11", "description": PRODUCTS["11"][0]}],
+    }
+    return decisions_file(
+        [{**product("11", "JUGOS"), "description": "OTRA DESCRIPCION"}], categories=[], mappings=[mapping]
+    )
+
+
+def test_the_same_file_with_an_applied_authorization_ends_with_no_changes(db: Session, admin: User) -> None:
+    """R02.1: once applied, the authorization is verifiable in the data (the mapping exists and the product is what
+    it gave), so repeating the file is not blocked and changes and records nothing."""
+    assert statuses(run(db, admin, _authorized_file())) == {"GASEOSAS": "applied", "11": "mismatch"}
+    after = events(db)
+    again = dry_run(db, _authorized_file())
+    assert again.blocked == []
+    assert again.effects == []
+    assert statuses(again) == {"GASEOSAS": "unchanged", "11": "mismatch"}  # the identity check still reports it
+    assert run(db, admin, _authorized_file()).changes() == 0
+    assert events(db) == after
+
+
+def test_an_obsolete_authorization_blocks_the_repeated_file(db: Session, admin: User) -> None:
+    run(db, admin, _authorized_file())
+    catalog.set_canonical(db, admin, _id(db, "11"), {"category_id": _category_id(db, "JUGOS")}, reason="Ahora a mano")
+    again = dry_run(db, _authorized_file())
+    assert len(again.blocked) == 1
+    assert "obsoleta" in again.blocked[0]
+    with pytest.raises(decisions.PlanBlockedError):
+        decisions.apply(db, admin, decisions.load_file(_authorized_file()), plan_token=again.plan_token, reason="x")
+    # Never matched: a product the existing mapping did not classify (no rubro) is refused too.
+    mapping = {
+        "decision": "P1",
+        "source_category": "GASEOSAS",
+        "category": "GASEOSAS",
+        "accepts_effects": [{"code": "20", "description": PRODUCTS["20"][0]}],
+    }
+    assert dry_run(db, decisions_file([], categories=[], mappings=[mapping])).blocked
 
 
 def test_a_conflict_on_a_product_p1_changes_blocks_the_plan(db: Session, admin: User) -> None:
